@@ -65,9 +65,10 @@ except ValueError:
     PORT = 4444
 VIEWER_LAN = ('--viewer-lan' in sys.argv[1:]
               or os.environ.get('SCREEN_VIEWER_LAN') == '1')
-# screenshot-render: the operator picks the interval in seconds.  The client
-# clamps with the same numbers, so both ends agree even on a hand-written
-# request.  0.5 s is the fastest sensible silent capture; 1 h is the ceiling.
+# screen-render (alias: screenshot-render): the operator picks the interval in
+# seconds.  The client clamps with the same numbers, so both ends agree even on
+# a hand-written request.  0.5 s is the fastest sensible silent capture; 1 h is
+# the ceiling.
 SCREENSHOT_RENDER_MIN_INTERVAL = 0.5
 SCREENSHOT_RENDER_MAX_INTERVAL = 3600.0
 SCREENSHOT_RENDER_DEFAULT_INTERVAL = 1.0
@@ -3690,6 +3691,7 @@ Ctrl+Z cancels it on the client."""
         self.frames = 0
         self.viewer_announced = False
         self.seconds = None
+        self.render = False         # True: screen-render (interval, not fps)
         self.stream_start = time.time()
         self.stopping = False
         self.stop_sent_at = None
@@ -3891,8 +3893,8 @@ Ctrl+Z cancels it on the client."""
     def ask_stop(self):
         """Tell the client to stop streaming (frames still in flight are
     drained until its closing message arrives)."""
-        if self.stopping:
-            return
+        if self.stopping or self.done.is_set():
+            return                  # already stopping, or it already ended
         self.stopping = True
         self.stop_sent_at = time.time()
         try:
@@ -3905,8 +3907,10 @@ Ctrl+Z cancels it on the client."""
 
     def _end_stream(self):
         if self.viewer is not None:
-            self.viewer.stop()
+            viewer = self.viewer
             self.viewer = None
+            viewer.on_stop = None       # a late page Stop must not re-ask
+            viewer.stop()
         if self.frames:
             what = ('Screenshot render'
                     if getattr(self, 'render', False) else 'Screen share')
@@ -3922,8 +3926,10 @@ Ctrl+Z cancels it on the client."""
         self.link.say("[+] Moved to the background: {}. It keeps running on the "
                       "client - 'jobs' shows it, 'stop' ends it.".format(self.label))
         if self.kind == 'screenshare':
+            view = ('screen render' if getattr(self, 'render', False)
+                    else 'screen share')
             self.link.say("[+] The live view keeps updating. 'stop' (or Ctrl+Z then "
-                          "Enter) ends the screen share.")
+                          "Enter) ends the {}.".format(view))
 
     def cancel(self, why='Ctrl+Z'):
         """Stop this operation on the client and give the prompt back."""
@@ -3936,7 +3942,8 @@ Ctrl+Z cancels it on the client."""
             self.transfer_status = 'canceling'
             what = '{} {}'.format(self.kind, self.transfer_name or self.label)
         elif self.kind == 'screenshare':
-            what = 'the screen share'
+            what = ('the screen render' if getattr(self, 'render', False)
+                    else 'the screen share')
         else:
             what = 'this operation'
         self.link.say("[+] {}: stopping {} on the client...".format(why, what))
@@ -7134,8 +7141,9 @@ OPTION_ROWS = [
     ('cancel [<N> ... | all]', 'List live transfers; stop selected ones after one y/N.'),
     ('screenshot [save_as]', "Take one picture of the client's screen."),
     ('screenshare [fps] [secs]', 'Live view in your browser; Ctrl+B leaves it running.'),
-    ('screenshot-render [secs]', 'One silent picture every N seconds (0.5-3600) '
-                                 'in your browser, like a slow video.'),
+    ('screen-render [secs]', 'One silent whole-screen picture every N seconds '
+                             '(0.5-3600) in your browser, like a slow video. '
+                             'Alias: screenshot-render.'),
     ('shell', 'Interactive shell on the client: type "exit" to come back '
               '(Ctrl+D on Unix; Ctrl+Z then Enter in cmd.exe), or Ctrl+] to '
               'force it closed.'),
@@ -7222,7 +7230,8 @@ def _print_help():
     print("[+]                   search -h                         (all search.py options)")
     print("[+] Extra commands:  shell                          (interactive shell on the client)")
     print("[+]                   screenshare [fps] [seconds]   (live view opens in your browser)")
-    print("[+]                   screenshot-render [seconds]    (one silent picture every N s, browser view)")
+    print("[+]                   screen-render [seconds]        (one silent whole-screen picture every N s, browser view)")
+    print("[+]                   screenshot-render [seconds]    (alias of screen-render)")
     print("[+]                   screenshot [save_as]           (one picture from the client)")
     print("[+]                   persist | unpersist           (client auto-starts after reboot/logon)")
     print("[+]                   download <client_path> [save_as]  |  upload <path> [<path>...]")
@@ -7544,9 +7553,13 @@ def _serve_one_command(link, line):
             print("[!] Connection lost: {}".format(e))
             return 'rescan'
         return 'keep'
-    if (line == 'screenshot-render' or line.startswith('screenshot-render ')
-            or line == 'screenshot_render'
-            or line.startswith('screenshot_render ')):
+    # 'screen-render' is the CLI name; 'screenshot-render' is kept as an
+    # alias so both spellings (and the underscore forms) work.  Check the
+    # first token only, so 'screen-render 0.5', 'screen_render .5' and a bare
+    # 'screen-render' all match and nothing else does.
+    head = line.split(None, 1)[0] if line.strip() else ''
+    if head in ('screen-render', 'screen_render',
+                'screenshot-render', 'screenshot_render'):
         # Silent screenshot every N seconds, shown live in the same browser
         # viewer a screen share uses.  0.5 s .. 1 h; default 1 s.
         parts = split_args(line)
@@ -7554,8 +7567,8 @@ def _serve_one_command(link, line):
         if len(parts) > 1:
             parsed = _render_interval(parts[1])
             if parsed is None:
-                print('[!] Usage: screenshot-render [seconds]  '
-                      '(0.5 - 3600; default 1)')
+                print('[!] Usage: screen-render [seconds]  '
+                      '(0.5 - 3600; default 1)  alias: screenshot-render')
                 return 'keep'
             interval = parsed
         _retire_screenshares(link)
@@ -7565,11 +7578,11 @@ def _serve_one_command(link, line):
         except Exception as e:
             print("[!] Could not start the local viewer: {}".format(e))
             return 'keep'
-        op = Op('screenshare', next_request_id(), label='screenshot-render')
+        op = Op('screenshare', next_request_id(), label='screen-render')
         op.viewer = viewer
         viewer.on_stop = op.ask_stop       # the page's Stop button is instant
         op.render = True
-        print("[+] Screenshot render: one silent picture every {:g}s.".format(
+        print("[+] Screen render: one silent picture every {:g}s.".format(
             interval))
         print("[+] Waiting for the first picture from the client...")
         status = ask(link, op, {'type': 'screenshot_render',
@@ -7604,7 +7617,6 @@ def _serve_one_command(link, line):
         op = Op('screenshare', next_request_id(), label='screenshare')
         op.seconds = seconds
         op.viewer = viewer
-        viewer.on_stop = op.ask_stop       # the page's Stop button is instant
         request = {'type': 'screenshare'}
         if fps:
             request['fps'] = fps
@@ -8739,6 +8751,17 @@ dispatch table the terminal prompt uses."""
         else:
             _gui_note('[!] GUI screenshare: {}'.format(result.get('error')))
         return 'keep'
+    if head in ('screen-render', 'screen_render',
+                'screenshot-render', 'screenshot_render'):
+        # Same name(s) as the terminal prompt, but started in the GUI worker so
+        # this dispatcher stays free: a screen-render runs until stopped (up to
+        # hours), and blocking here would freeze every later console command.
+        interval = (parts[1] if len(parts) > 1
+                    else SCREENSHOT_RENDER_DEFAULT_INTERVAL)
+        result = gui_screen_start(interval=interval)
+        if not result.get('ok'):
+            _gui_note('[!] GUI screen-render: {}'.format(result.get('error')))
+        return 'keep'
     if head == 'screenshot' and len(parts) == 1:
         result = gui_screenshot_start()
         if not result.get('ok'):
@@ -9856,7 +9879,11 @@ def gui_screen_start(fps=None, interval=None):
                      else 'GUI screenshare')
             op = _QuietOp('screenshare', next_request_id(), label=label)
             op.viewer = viewer
-            viewer.on_stop = op.ask_stop   # the page's Stop button is instant
+            op.render = render_seconds is not None
+            # Only screen-render gets the instant page-Stop callback; a normal
+            # GUI screenshare keeps its previous behaviour untouched.
+            if render_seconds is not None:
+                viewer.on_stop = op.ask_stop
             op.background = True
             GUI_STATE.screen_op = op
             if render_seconds is not None:
@@ -10687,8 +10714,9 @@ _GUI_PAGE_HTML += r"""<body>
           session, ↑/↓ walks the history, Tab completes, Ctrl+L clears.
           <b>shell</b> here opens the interactive shell in the Shell tab;
           <b>screenshare</b> opens the live tab, and
-          <b>screenshot-render &lt;seconds&gt;</b> opens a silent
-          one-picture-per-N-seconds view in the same tab.</p>
+          <b>screen-render &lt;seconds&gt;</b> opens a silent
+          one-picture-per-N-seconds view in the same tab
+          (alias: screenshot-render).</p>
         <div class="toolbar">
           <button class="key" data-cmd="session">session</button>
           <button class="key" data-cmd="jobs">jobs</button>
