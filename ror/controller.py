@@ -181,16 +181,15 @@ SEND_STALL_TIMEOUT = 30          # seconds a send may make no progress
 SEND_TIMEOUT = 2                 # seconds one blocking send() may park in the kernel
 
 
-def send_msg(conn, obj):
-    """Send one length-prefixed JSON message in bounded chunks.
+def _send_chunked(conn, data):
+    """Send one buffer in bounded chunks, judging the peer by progress.
 
-A 50 MB upload sent as one sendall() could freeze the whole controller on
-a client that stopped reading (the OS retransmits for ~15 minutes). Now
-every chunk is bounded.  A send timeout is fatal: the kernel may have
-accepted part of the chunk before timing out, and neither sockets nor TLS
-report that count, so retrying would corrupt the next framed message."""
-    payload = json.dumps(obj, separators=(',', ':')).encode('utf-8')
-    view = memoryview(len(payload).to_bytes(4, 'big') + payload)
+    A 50 MB upload sent as one sendall() could freeze the whole controller on
+    a client that stopped reading (the OS retransmits for ~15 minutes).  A
+    send timeout is fatal: the kernel may have accepted part of the chunk
+    before timing out, and neither sockets nor TLS report that count, so
+    retrying would corrupt the next framed message."""
+    view = memoryview(data)
     last_progress = time.time()
     while view:
         try:
@@ -206,6 +205,21 @@ report that count, so retrying would corrupt the next framed message."""
         if time.time() - last_progress > SEND_STALL_TIMEOUT:
             raise OSError('send stalled: the client stopped reading')
         time.sleep(0.02)
+
+
+def send_msg(conn, obj):
+    """Send one length-prefixed JSON message in bounded chunks.
+
+Large file chunks are sent as header + payload views: prepending four bytes
+must not copy a 1.4 MB base64 message.  Small chatty messages keep the
+single-buffer path so a keystroke or reply costs one send(), not two."""
+    payload = json.dumps(obj, separators=(',', ':')).encode('utf-8')
+    header = len(payload).to_bytes(4, 'big')
+    if len(payload) < 256 * 1024:
+        _send_chunked(conn, header + payload)
+    else:
+        _send_chunked(conn, header)
+        _send_chunked(conn, payload)
 
 
 def recv_msg(conn, deadline=None):
@@ -1399,15 +1413,21 @@ framing.
         return data
 
     def _read_line(self):
-        while b'\r\n' not in self._buf:
+        # find() scans in C and bytes() copies only the line; the consumed
+        # prefix is dropped in O(1) by CPython's bytearray, unlike the old
+        # partition()+bytearray(rest) pair which copied the whole tail twice.
+        while True:
+            end = self._buf.find(b'\r\n')
+            if end >= 0:
+                break
             if len(self._buf) > HTTP_MAX_LINE:
                 raise OSError('HTTP chunk line is too large')
             self._read_more()
-        line, _sep, rest = self._buf.partition(b'\r\n')
-        if len(line) > HTTP_MAX_LINE:
+        if end > HTTP_MAX_LINE:
             raise OSError('HTTP chunk line is too large')
-        self._buf = bytearray(rest)
-        return bytes(line)
+        line = bytes(self._buf[:end])
+        del self._buf[:end + 2]
+        return line
 
     def _write_local(self, data):
         """Feed decoded body bytes to the application side of the pair."""
@@ -4629,29 +4649,39 @@ def _shell_backspace_byte(client_os):
     return b'\x08'
 
 
+_SHELL_WIN_STDIN_TABLES = {}
+
+
+def _shell_windows_stdin_table(erase):
+    """Cached 256-byte translation table for Windows console input."""
+    table = _SHELL_WIN_STDIN_TABLES.get(erase)
+    if table is None:
+        buf = bytearray(range(256))
+        buf[0x0a] = 0x0d       # lone LF -> CR
+        buf[0x08] = erase      # BS  -> destination erase byte
+        buf[0x7f] = erase      # DEL -> destination erase byte
+        table = bytes(buf)
+        _SHELL_WIN_STDIN_TABLES[erase] = table
+    return table
+
+
 def _shell_windows_stdin_bytes(data, client_os=None):
     """Translate raw terminal bytes to what a Windows console PTY expects.
 
     Enter reaches a byte reader as CR or LF (or CRLF); send one CR so a Unix
     client gets exactly one NL and a Windows console gets exactly one Enter.
     Both backspace bytes become the destination's erase byte.
+
+    CRLF collapse and translation run in C instead of a per-byte Python loop;
+    the result is byte-identical to the previous implementation.
     """
-    out = bytearray()
-    index = 0
-    while index < len(data):
-        byte = data[index]
-        if byte == 0x0d:
-            out.append(0x0d)
-            if index + 1 < len(data) and data[index + 1] == 0x0a:
-                index += 1
-        elif byte == 0x0a:
-            out.append(0x0d)
-        elif byte in (0x08, 0x7f):
-            out += _shell_backspace_byte(client_os)
-        else:
-            out.append(byte)
-        index += 1
-    return bytes(out)
+    if not data:
+        return b''
+    erase = 0x7f if client_os in ('linux', 'macos', 'ios', 'android') else 0x08
+    data = bytes(data)
+    if b'\r\n' in data:
+        data = data.replace(b'\r\n', b'\r')
+    return data.translate(_shell_windows_stdin_table(erase))
 
 
 def _shell_stdout(data):

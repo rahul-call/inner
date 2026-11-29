@@ -4,7 +4,7 @@
 #                   macOS, Android/Termux and iOS-aware; instant commands, fast
 #                   capture, persistent + shell, screen share in its own thread,
 #                   Ctrl+B background / Ctrl+Z kill, queued requests answered,
-#                   floods cut off not killed) lala
+#                   floods cut off not killed)
 
 import atexit
 import base64
@@ -52,7 +52,7 @@ http = 'http'
 https = 'https'
 connection_type = auto         # <- auto / https / http / tcp
 
-DEFAULT_IP = 'https://omarchy.taile8340b.ts.net'
+DEFAULT_IP = 'https://mxxxxxxxxxxxxxxxxx40b.ts.net'
 DEFAULT_PORT = 4444
 RETRY_DELAY = 1               # seconds between reconnect attempts
 CONNECT_TIMEOUT = 3           # seconds a TCP connect may take before we retry
@@ -715,11 +715,18 @@ def send_msg(conn, obj):
     the same time: without the lock their 4-byte length headers and payloads
     would interleave and desync the whole protocol."""
     payload = json.dumps(obj, separators=(',', ':')).encode('utf-8')
+    header = len(payload).to_bytes(4, 'big')
     # One buffer under the lock: if this fails part-way the connection is
     # retired; the controller must never interpret the next message as the
-    # tail of a previous one.
+    # tail of a previous one.  Large payloads (file chunks, screenshots) are
+    # sent as header + payload views so prepending four bytes does not copy
+    # the whole message; small chatty messages keep the single-send path.
     with SEND_LOCK:
-        _send_chunked(conn, len(payload).to_bytes(4, 'big') + payload)
+        if len(payload) < 256 * 1024:
+            _send_chunked(conn, header + payload)
+        else:
+            _send_chunked(conn, header)
+            _send_chunked(conn, payload)
 
 
 def _valid_req_id(req_id):
@@ -2338,6 +2345,57 @@ def _hyprland_pointer(image_size):
     return None
 
 
+_X11_LOCK = threading.Lock()
+_X11_LIB = {'lib': None, 'failed_at': 0.0}
+X11_RETRY = 300.0                # re-probe a missing library occasionally
+
+
+def _x11_library():
+    """Load libX11 and declare its prototypes once.
+
+    find_library() walks the linker cache (~1.6 ms here) and the argtypes were
+    re-assigned on every streamed frame; the library handle and prototypes are
+    immutable, so both are cached.  A missing library is retried every five
+    minutes rather than on every frame.
+    """
+    with _X11_LOCK:
+        lib = _X11_LIB['lib']
+        if lib is not None:
+            return lib
+        now = time.monotonic()
+        if _X11_LIB['failed_at'] and now - _X11_LIB['failed_at'] < X11_RETRY:
+            return None
+        try:
+            import ctypes
+            import ctypes.util
+            name = ctypes.util.find_library('X11')
+            if not name:
+                raise OSError('libX11 not found')
+            lib = ctypes.CDLL(name)
+            lib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            lib.XOpenDisplay.restype = ctypes.c_void_p
+            lib.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            lib.XDefaultRootWindow.restype = ctypes.c_ulong
+            lib.XQueryPointer.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong,
+                ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+                ctypes.POINTER(ctypes.c_uint)]
+            lib.XQueryPointer.restype = ctypes.c_int
+            lib.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.XDisplayWidth.restype = ctypes.c_int
+            lib.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.XDisplayHeight.restype = ctypes.c_int
+            lib.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            lib.XCloseDisplay.restype = ctypes.c_int
+        except Exception:
+            _X11_LIB['failed_at'] = now
+            return None
+        _X11_LIB['lib'] = lib
+        return lib
+
+
 def _x11_pointer(image_size):
     """X11 pointer via libX11 (no xdotool dependency) mapped to the image.
 
@@ -2346,32 +2404,10 @@ def _x11_pointer(image_size):
     dimensions to convert.  Works on a real X11 session and in a VMware/X11
     guest; under Wayland it only sees XWayland and is therefore not used.
     """
-    try:
-        import ctypes
-        import ctypes.util
-        name = ctypes.util.find_library('X11')
-        if not name:
-            return None
-        x11 = ctypes.CDLL(name)
-        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        x11.XOpenDisplay.restype = ctypes.c_void_p
-        x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
-        x11.XDefaultRootWindow.restype = ctypes.c_ulong
-        x11.XQueryPointer.argtypes = [
-            ctypes.c_void_p, ctypes.c_ulong,
-            ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
-            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
-            ctypes.POINTER(ctypes.c_uint)]
-        x11.XQueryPointer.restype = ctypes.c_int
-        x11.XDisplayWidth.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        x11.XDisplayWidth.restype = ctypes.c_int
-        x11.XDisplayHeight.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        x11.XDisplayHeight.restype = ctypes.c_int
-        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        x11.XCloseDisplay.restype = ctypes.c_int
-    except Exception:
+    x11 = _x11_library()
+    if x11 is None:
         return None
+    import ctypes
 
     display = x11.XOpenDisplay(None)
     if not display:
@@ -2568,8 +2604,6 @@ def _draw_cursor_overlay(img, position=None):
         if position is None:
             return img
         from PIL import Image, ImageDraw
-        overlay = Image.new('RGBA', img.size, (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
         x, y = position
         # A small, recognisable arrow.  Keep it inside the frame at the edges
         # (the hotspot still points at the real cursor position).  Scale it a
@@ -2584,11 +2618,25 @@ def _draw_cursor_overlay(img, position=None):
                   (x + int(8 * scale), y + int(27 * scale)),
                   (x + int(4 * scale), y + int(18 * scale)),
                   (x, y + int(23 * scale))]
+        # Only the arrow's own bounding box needs an overlay.  A full-frame
+        # transparent RGBA image costs O(width*height) allocation and
+        # compositing on every streamed frame, while the pointer covers a few
+        # dozen pixels; the result is pixel-identical because every pixel
+        # outside this box stays untouched in both versions.
+        left = max(0, min(px for px, _py in points) - 2)
+        top = max(0, min(py for _px, py in points) - 2)
+        right = min(img.width, max(px for px, _py in points) + 3)
+        bottom = min(img.height, max(py for _px, py in points) + 3)
+        if right <= left or bottom <= top:
+            return img
+        overlay = Image.new('RGBA', (right - left, bottom - top), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        shifted = [(px - left, py - top) for px, py in points]
         # White fill with a black border: visible on both dark and light
         # desktops (including a mostly white Windows PowerShell window).
-        draw.polygon(points, fill=(255, 255, 255, 245),
+        draw.polygon(shifted, fill=(255, 255, 255, 245),
                      outline=(0, 0, 0, 255), width=2)
-        img.paste(overlay, (0, 0), overlay)
+        img.paste(overlay, (left, top), overlay)
     except Exception:
         pass
     return img
@@ -2617,7 +2665,18 @@ def grab_screen(fast=False):
 
     def _load(data):
         from PIL import Image
-        return Image.open(io.BytesIO(data)).convert('RGB')
+        image = Image.open(io.BytesIO(data))
+        if fast:
+            # A stream frame is immediately shrunk to SCREEN_SIZE or less.
+            # JPEG draft mode decodes at 1/2, 1/4 or 1/8 scale in one pass, so
+            # a 1080p capture is never expanded to full resolution first; the
+            # final thumbnail then only fixes the small remainder.  One-shot
+            # screenshots keep full resolution because fast is False there.
+            try:
+                image.draft('RGB', SCREEN_SIZE)
+            except Exception:
+                pass
+        return image.convert('RGB')
 
     def from_stdout(cmd):
         # Capture stdout into a private file instead of unbounded PIPE memory:
@@ -3025,12 +3084,15 @@ def _sleep_until(deadline, stop_event):
 def _send_frame(conn, jpeg):
     """Write one JPEG frame ('\\x01' marks it as a frame, not JSON).
 
-    The length prefix and the frame go in one bounded write. If the peer
-    stops reading, the worker shuts the whole socket down instead of letting
-    the main loop append a JSON reply to a half-written frame."""
-    payload = b'\x01' + jpeg
+    The length prefix/marker and the JPEG go out as two bounded views under
+    SEND_LOCK, so no other sender can interleave and a large frame is not
+    copied just to prepend five bytes.  If the peer stops reading, the worker
+    shuts the whole socket down instead of letting the main loop append a JSON
+    reply to a half-written frame."""
+    head = (len(jpeg) + 1).to_bytes(4, 'big') + b'\x01'
     with SEND_LOCK:
-        _send_chunked(conn, len(payload).to_bytes(4, 'big') + payload)
+        _send_chunked(conn, head)
+        _send_chunked(conn, jpeg)
 
 
 def stream_screen(conn, fps=None, stop_event=None, req_id=None):
@@ -6622,27 +6684,197 @@ def _connect_target(host, port):
     """Connect by IP without DNS, or by hostname with our bounded resolver."""
     if _is_numeric_host(host):
         return socket.create_connection((host, port), timeout=CONNECT_TIMEOUT)
-    addresses = _resolve_host(host, port)
-    last_error = None
-    for family, socktype, proto, sockaddr in _order_addresses(host, port, addresses):
-        candidate = None
+    addresses = _order_addresses(host, port, _resolve_host(host, port))
+    sock, winner = _connect_addresses(addresses)
+    with _GOOD_ADDR_LOCK:
+        _GOOD_ADDR[(host, port)] = winner + (time.time(),)
+    return sock
+
+
+HAPPY_EYEBALLS_DELAY = 0.25      # RFC 8305 first-attempt stagger
+
+_CONNECT_IN_PROGRESS = frozenset(
+    code for code in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY,
+                      errno.EINTR,
+                      getattr(errno, 'WSAEWOULDBLOCK', None),
+                      getattr(errno, 'WSAEINPROGRESS', None),
+                      getattr(errno, 'WSAEALREADY', None),
+                      getattr(errno, 'WSAEINTR', None))
+    if code is not None)
+
+
+def _connect_in_progress(exc):
+    """True for the normal 'connection started, not finished' condition.
+
+    BlockingIOError is what CPython raises on POSIX and Windows, but some
+    platform/socket shims surface a plain OSError with the Winsock code, so
+    accept both forms instead of treating a live attempt as a failure.
+    """
+    return (isinstance(exc, BlockingIOError)
+            or getattr(exc, 'errno', None) in _CONNECT_IN_PROGRESS
+            or getattr(exc, 'winerror', None) in (10004, 10035, 10036, 10037))
+
+
+# Winsock equivalents of the POSIX codes we map to OSError subclasses.  The
+# blocking connect() this race replaces let CPython map them; SO_ERROR returns
+# the raw number, so the mapping is repeated here to keep the same exception
+# types (and therefore the same user-facing connect hints) on Windows.
+_WSA_CODES = {
+    'refused': getattr(errno, 'WSAECONNREFUSED', 10061),
+    'reset': getattr(errno, 'WSAECONNRESET', 10054),
+    'aborted': getattr(errno, 'WSAECONNABORTED', 10053),
+    'timedout': getattr(errno, 'WSAETIMEDOUT', 10060),
+    'access': getattr(errno, 'WSAEACCES', 10013),
+}
+
+
+def _connect_error(code):
+    try:
+        text = os.strerror(code)
+    except (ValueError, OverflowError):
+        text = 'connect failed'
+    if code in (errno.ECONNREFUSED, _WSA_CODES['refused']):
+        return ConnectionRefusedError(code, text)
+    if code in (errno.ECONNRESET, _WSA_CODES['reset']):
+        return ConnectionResetError(code, text)
+    if code in (errno.ECONNABORTED, _WSA_CODES['aborted']):
+        return ConnectionAbortedError(code, text)
+    if code in (errno.ETIMEDOUT, _WSA_CODES['timedout']):
+        return TimeoutError(code, text)
+    if code in (errno.EACCES, errno.EPERM, _WSA_CODES['access']):
+        return PermissionError(code, text)
+    if os.name == 'nt' and code >= 10000:
+        # Preserve winerror for the no-route hint (WSAENETUNREACH=10051,
+        # WSAEHOSTUNREACH=10065); on Windows the 4th argument sets it.
         try:
-            candidate = socket.socket(family, socktype, proto)
-            candidate.settimeout(CONNECT_TIMEOUT)
-            candidate.connect(sockaddr)
-        except OSError as e:
-            last_error = e
-            if candidate is not None:
+            return OSError(code, text, None, code)
+        except TypeError:
+            pass
+    return OSError(code, text)
+
+
+def _close_quietly(sock):
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def _connect_addresses(addresses):
+    """Connect to the first reachable address, racing address families.
+
+    The old loop gave every address a full CONNECT_TIMEOUT in sequence: a
+    blackholed IPv6 address delayed a working IPv4 address by three seconds on
+    every fresh connect.  Now the preferred address starts immediately and the
+    next one follows after HAPPY_EYEBALLS_DELAY unless the first already
+    finished; a failed attempt frees its slot for the next address at once.
+    At most two attempts are in flight, so a host with many A/AAAA records
+    cannot open a burst of connections.
+
+    The winner is a normal blocking socket with the same CONNECT_TIMEOUT the
+    old code returned; losers are closed.  Every address is still tried, and
+    the error from the last failed attempt is raised exactly as before.
+    """
+    pending = deque(addresses)
+    active = {}                 # socket -> (deadline, address tuple)
+    next_start = 0.0
+    last_error = None
+    while pending or active:
+        now = time.monotonic()
+        if pending and len(active) < 2 and (not active or now >= next_start):
+            family, socktype, proto, sockaddr = pending.popleft()
+            try:
+                sock = socket.socket(family, socktype, proto)
+            except OSError as exc:
+                last_error = exc
+                next_start = 0.0
+                continue
+            try:
+                sock.setblocking(False)
+                sock.connect(sockaddr)
+            except OSError as exc:
+                if not _connect_in_progress(exc):
+                    last_error = exc
+                    _close_quietly(sock)
+                    next_start = 0.0
+                    continue
+                in_progress = True       # EINPROGRESS/EWOULDBLOCK: normal
+            else:
+                in_progress = False      # connect completed immediately
+            if not in_progress:
                 try:
-                    candidate.close()
-                except OSError:
-                    pass
+                    sock.setblocking(True)
+                    sock.settimeout(CONNECT_TIMEOUT)
+                except OSError as exc:
+                    last_error = exc
+                    _close_quietly(sock)
+                    next_start = 0.0
+                    continue
+                for other in active:
+                    _close_quietly(other)
+                active.clear()
+                return sock, (family, socktype, proto, sockaddr)
+            active[sock] = (now + CONNECT_TIMEOUT,
+                            (family, socktype, proto, sockaddr))
+            next_start = now + HAPPY_EYEBALLS_DELAY
             continue
-        with _GOOD_ADDR_LOCK:
-            _GOOD_ADDR[(host, port)] = (family, socktype, proto, sockaddr,
-                                        time.time())
-        return candidate
-    raise last_error or OSError('no usable address for {}'.format(host))
+
+        timeout = None
+        if pending and len(active) < 2:
+            timeout = max(0.0, next_start - now)
+        if active:
+            earliest = min(item[0] for item in active.values())
+            wait = max(0.0, earliest - now)
+            timeout = wait if timeout is None else min(timeout, wait)
+        else:
+            # Every attempt failed; start the next address immediately.
+            continue
+        try:
+            _readable, writable, exceptional = select.select(
+                [], list(active), list(active), timeout)
+        except OSError as exc:
+            last_error = exc
+            for sock in list(active):
+                _close_quietly(sock)
+            active.clear()
+            continue
+        now = time.monotonic()
+        for sock in set(writable) | set(exceptional):
+            item = active.get(sock)
+            if item is None:
+                continue
+            _deadline, addr = item
+            try:
+                code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            except OSError as exc:
+                code = getattr(exc, 'errno', None) or errno.EIO
+            if code == 0:
+                try:
+                    sock.setblocking(True)
+                    sock.settimeout(CONNECT_TIMEOUT)
+                except OSError as exc:
+                    last_error = exc
+                    _close_quietly(sock)
+                    del active[sock]
+                    next_start = 0.0
+                    continue
+                for other in active:
+                    if other is not sock:
+                        _close_quietly(other)
+                active.clear()
+                return sock, addr
+            last_error = _connect_error(code)
+            _close_quietly(sock)
+            del active[sock]
+            next_start = 0.0
+        for sock, item in list(active.items()):
+            deadline, _addr = item
+            if now >= deadline:
+                last_error = socket.timeout('timed out connecting')
+                _close_quietly(sock)
+                del active[sock]
+                next_start = 0.0
+    raise last_error or OSError('no usable address')
 
 
 # ---------------------------------------------------------------------------
@@ -6863,15 +7095,21 @@ class HttpTunnel(object):
         return data
 
     def _read_line(self):
-        while b'\r\n' not in self._buf:
+        # find() scans in C and bytes() copies only the line; the consumed
+        # prefix is dropped in O(1) by CPython's bytearray, unlike the old
+        # partition()+bytearray(rest) pair which copied the whole tail twice.
+        while True:
+            end = self._buf.find(b'\r\n')
+            if end >= 0:
+                break
             if len(self._buf) > HTTP_MAX_LINE:
                 raise OSError('HTTP chunk line is too large')
             self._read_more()
-        line, _sep, rest = self._buf.partition(b'\r\n')
-        if len(line) > HTTP_MAX_LINE:
+        if end > HTTP_MAX_LINE:
             raise OSError('HTTP chunk line is too large')
-        self._buf = bytearray(rest)
-        return bytes(line)
+        line = bytes(self._buf[:end])
+        del self._buf[:end + 2]
+        return line
 
     def _write_local(self, data):
         """Feed decoded body bytes to the application side of the pair.
@@ -7392,16 +7630,21 @@ class _BodyStream(object):
                     pass
 
     def _line(self):
-        while b'\r\n' not in self.wire:
+        # Same O(1) prefix-delete trick as HttpTunnel._read_line: find()
+        # scans in C and only the line is copied, not the whole unread tail.
+        while True:
+            end = self.wire.find(b'\r\n')
+            if end >= 0:
+                break
             if len(self.wire) > HTTP_MAX_LINE:
                 raise OSError('HTTP body line is too large')
             chunk = self._recv(timeout=CMON_WS_DEAD)
             if not chunk:
                 raise OSError('HTTP body ended early')
             self.wire += chunk
-        line, _sep, rest = self.wire.partition(b'\r\n')
-        self.wire = bytearray(rest)
-        return bytes(line)
+        line = bytes(self.wire[:end])
+        del self.wire[:end + 2]
+        return line
 
     def _need_wire(self, n):
         while len(self.wire) < n:
@@ -8116,6 +8359,47 @@ def _half_connect(host, port, use_tls=True, role='control', token=None):
         raise
 
 
+_TLS_CONTEXT_LOCK = threading.Lock()
+_TLS_CONTEXT_CACHE = {}
+_TLS_CONTEXT_MAX = 8
+_TLS_CONTEXT_TTL = 600.0        # bounds platforms without a CA-file mtime
+
+
+def _file_stamp(path):
+    """Identity of a CA file/bundle: changes invalidate the cached context."""
+    if not path:
+        return None
+    try:
+        info = os.stat(path)
+    except OSError:
+        return (path, None, None)
+    return (path, info.st_mtime_ns, info.st_size)
+
+
+def _tls_context_key(verify, insecure, private, allow_self_signed):
+    """Everything a client SSLContext depends on.
+
+    create_default_context() reads the trust store and SSL_CERT_FILE/DIR at
+    creation time, so the key includes their current identity.  A CA bundle
+    rotated while the client runs therefore gets a fresh context instead of a
+    stale trust store.
+    """
+    cafile = os.environ.get('CONTROLLER_TLS_CA') or None
+    if verify and cafile:
+        stamps = (_file_stamp(cafile),)
+    else:
+        try:
+            paths = ssl.get_default_verify_paths()
+        except Exception:
+            paths = None
+        stamps = tuple(_file_stamp(getattr(paths, name, None))
+                       for name in ('cafile', 'capath')) if paths else ()
+    return (bool(verify), bool(insecure), bool(private),
+            bool(allow_self_signed), cafile,
+            os.environ.get('SSL_CERT_FILE'),
+            os.environ.get('SSL_CERT_DIR'), stamps)
+
+
 def _client_tls_context(host='', allow_self_signed=False):
     """TLS 1.2/1.3 client context with safe defaults.
 
@@ -8125,12 +8409,25 @@ def _client_tls_context(host='', allow_self_signed=False):
     behavior.  CONTROLLER_TLS_VERIFY=1 forces verification (with an optional
     CONTROLLER_TLS_CA bundle).  CONTROLLER_TLS_INSECURE=1 explicitly opts out
     for a public hostname when the user really wants that.
+
+    The context is cached: it is immutable after configuration and reusing it
+    saves a full system trust-store load on every connect/reconnect (and lets
+    OpenSSL reuse its own state).  The cache key covers every input, including
+    CA file mtime/size, so a changed bundle or environment is never ignored.
     """
     verify_text = (os.environ.get('CONTROLLER_TLS_VERIFY') or '').strip().lower()
     insecure_text = (os.environ.get('CONTROLLER_TLS_INSECURE') or '').strip().lower()
     verify = verify_text in ('1', 'true', 'yes', 'on')
     insecure = insecure_text in ('1', 'true', 'yes', 'on')
     private = _host_is_private(host)
+    key = _tls_context_key(verify, insecure, private, allow_self_signed)
+    now = time.monotonic()
+    with _TLS_CONTEXT_LOCK:
+        entry = _TLS_CONTEXT_CACHE.get(key)
+        if entry is not None and now - entry[1] <= _TLS_CONTEXT_TTL:
+            return entry[0]
+        if entry is not None:
+            _TLS_CONTEXT_CACHE.pop(key, None)
     try:
         if verify:
             cafile = os.environ.get('CONTROLLER_TLS_CA') or None
@@ -8153,6 +8450,10 @@ def _client_tls_context(host='', allow_self_signed=False):
             context.set_alpn_protocols(['http/1.1'])
         except (AttributeError, NotImplementedError):
             pass
+        with _TLS_CONTEXT_LOCK:
+            if len(_TLS_CONTEXT_CACHE) >= _TLS_CONTEXT_MAX:
+                _TLS_CONTEXT_CACHE.pop(next(iter(_TLS_CONTEXT_CACHE)))
+            _TLS_CONTEXT_CACHE[key] = (context, time.monotonic())
         return context
     except (OSError, ssl.SSLError) as e:
         raise OSError('cannot create TLS client context: {}'.format(e))
