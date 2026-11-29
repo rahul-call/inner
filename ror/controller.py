@@ -1,7 +1,8 @@
 # controller.py - v20 (automatic TCP / HTTP / HTTPS transport; one port accepts
 #                   every client and every tunnel; direct TLS; Pinggy and ngrok
 #                   aware; Ctrl+B background operations, Ctrl+Z stops a command,
-#                   a screen share or a screenshot; jobs/stop; several clients
+#                   a screen share, a screenshot or a screenshot-render;
+#                   jobs/stop; several clients
 #                   as numbered sessions with 'session' / 'connect session N';
 #                   'show options' prints a two-column command cheat sheet;
 #                   'exit' leaves only this controller (clients reconnect),
@@ -64,6 +65,12 @@ except ValueError:
     PORT = 4444
 VIEWER_LAN = ('--viewer-lan' in sys.argv[1:]
               or os.environ.get('SCREEN_VIEWER_LAN') == '1')
+# screenshot-render: the operator picks the interval in seconds.  The client
+# clamps with the same numbers, so both ends agree even on a hand-written
+# request.  0.5 s is the fastest sensible silent capture; 1 h is the ceiling.
+SCREENSHOT_RENDER_MIN_INTERVAL = 0.5
+SCREENSHOT_RENDER_MAX_INTERVAL = 3600.0
+SCREENSHOT_RENDER_DEFAULT_INTERVAL = 1.0
 MAX_MSG = 96 * 1024 * 1024     # sanity bound for one protocol message
 TRANSFER_CHUNK = 1024 * 1024   # streamed file bytes carried by one JSON message
 MAX_TRANSFER_CHUNK = 4 * 1024 * 1024   # receiver-side sanity bound only
@@ -2911,6 +2918,23 @@ sent: a UDP connect only selects the default route)."""
         return None
 
 
+def _render_interval(value, default=None):
+    """Parse a screenshot-render interval (seconds) and clamp it.
+
+    Anything that is not a positive number is rejected (None) unless a
+    ``default`` is supplied.  Both ends clamp to the same 0.5..3600 range."""
+    if value is None or value == '':
+        return default
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    if seconds <= 0 or seconds != seconds:      # <= 0 or NaN
+        return None
+    return max(SCREENSHOT_RENDER_MIN_INTERVAL,
+               min(seconds, SCREENSHOT_RENDER_MAX_INTERVAL))
+
+
 class BrowserViewer:
     """Tiny local web server. Serves the newest received frame as an MJPEG
 stream so the controller's own browser can watch the client's screen."""
@@ -2919,6 +2943,7 @@ stream so the controller's own browser can watch the client's screen."""
         self.jpeg = None            # newest frame (already JPEG)
         self.seq = 0                # bumped on every new frame
         self.stop_requested = False
+        self.on_stop = None         # called when the page's Stop button is used
         self.cond = threading.Condition()
         self.server = None
         self.url = None
@@ -2929,6 +2954,19 @@ stream so the controller's own browser can watch the client's screen."""
             self.jpeg = jpeg
             self.seq += 1
             self.cond.notify_all()
+
+    def request_stop(self):
+        """The page's Stop button.  Ask the operation immediately instead of
+        waiting for the next frame - a screenshot-render may be minutes away."""
+        self.stop_requested = True
+        with self.cond:
+            self.cond.notify_all()
+        callback = self.on_stop
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
 
     def start(self):
         viewer = self
@@ -2982,9 +3020,7 @@ stream so the controller's own browser can watch the client's screen."""
                         pass        # browser tab closed or stopped reading
                     return
                 if self.path.startswith('/stop'):
-                    viewer.stop_requested = True
-                    with viewer.cond:
-                        viewer.cond.notify_all()
+                    viewer.request_stop()
                     body = b'<html><body><h3>Stopped. You can close this tab.</h3></body></html>'
                     self.send_response(200)
                     self.send_header('Content-Type', 'text/html')
@@ -3677,6 +3713,18 @@ Ctrl+Z cancels it on the client."""
             return self._frame(msg)
         if not self._is_mine(msg):
             return False
+        if mtype == 'search_chunk':
+            # A search streams its findings while it runs; print each chunk
+            # as-is (the client already formatted it exactly like search.py).
+            data = msg.get('data', '')
+            if isinstance(data, str) and data:
+                self.link.say(data.rstrip('\n'))
+            return True
+        if mtype == 'search_done':
+            code = msg.get('exit_code')
+            self.succeeded = not (isinstance(code, int) and code != 0)
+            self.done.set()
+            return True
         if mtype == 'transfer_progress':
             if self.transfer is not None:
                 try:
@@ -3860,7 +3908,9 @@ Ctrl+Z cancels it on the client."""
             self.viewer.stop()
             self.viewer = None
         if self.frames:
-            self.link.say("[+] Screen share ended ({} frames).".format(self.frames))
+            what = ('Screenshot render'
+                    if getattr(self, 'render', False) else 'Screen share')
+            self.link.say("[+] {} ended ({} frames).".format(what, self.frames))
         self.done.set()
 
     # -- what the user can do to a running operation -------------------------
@@ -7067,6 +7117,9 @@ OPTION_ROWS = [
     ('connect session <N>', 'Older name for "session <N>" - same switch.'),
     ('cd <dir>', "Change the client's working directory; it persists."),
     ('<shell command>', "Run it on the client, in that OS's own shell."),
+    ('search "<query>" [opts]', 'Search file contents, file names and folder names on the client.'),
+    ('search "<query>" -t system', 'Search the whole client system (all drives/mounts).'),
+    ('search -h', 'Every search.py option (-i, -W, -a, --no-hidden, -j, -m, ...).'),
     ('download <client_path> [save_as]', 'Copy a file from the client to this machine.'),
     ('download --multi <path> <path>...', 'Download several files/folders at once.'),
     ('upload <local_path> [<path>...]', 'Upload one or many files/folders (globs work).'),
@@ -7081,6 +7134,8 @@ OPTION_ROWS = [
     ('cancel [<N> ... | all]', 'List live transfers; stop selected ones after one y/N.'),
     ('screenshot [save_as]', "Take one picture of the client's screen."),
     ('screenshare [fps] [secs]', 'Live view in your browser; Ctrl+B leaves it running.'),
+    ('screenshot-render [secs]', 'One silent picture every N seconds (0.5-3600) '
+                                 'in your browser, like a slow video.'),
     ('shell', 'Interactive shell on the client: type "exit" to come back '
               '(Ctrl+D on Unix; Ctrl+Z then Enter in cmd.exe), or Ctrl+] to '
               'force it closed.'),
@@ -7162,8 +7217,12 @@ def _print_help():
     print("[+] Type 'show options' for a two-column cheat sheet of every")
     print("    command, plus the terminal commands of each client OS.")
     print("[+] Shell commands run on the client (cd persists now).")
+    print("[+]                   search \"<query>\" [opts]        (contents/file/folder names on the client)")
+    print("[+]                   search \"<query>\" -t system     (search the whole client system)")
+    print("[+]                   search -h                         (all search.py options)")
     print("[+] Extra commands:  shell                          (interactive shell on the client)")
     print("[+]                   screenshare [fps] [seconds]   (live view opens in your browser)")
+    print("[+]                   screenshot-render [seconds]    (one silent picture every N s, browser view)")
     print("[+]                   screenshot [save_as]           (one picture from the client)")
     print("[+]                   persist | unpersist           (client auto-starts after reboot/logon)")
     print("[+]                   download <client_path> [save_as]  |  upload <path> [<path>...]")
@@ -7462,12 +7521,61 @@ def _serve_one_command(link, line):
         if ask(link, op, {'type': line}, cancelable=False, backgroundable=False) == 'dead':
             return 'rescan'
         return 'keep'
+    if line == 'search' or line.startswith('search '):
+        # The whole search.py feature set runs on the client; this command is
+        # only the thin bridge (search "help" -t system searches the machine).
+        search_line = line[len('search'):].strip()
+        if not search_line:
+            print('[!] Usage: search "<query>" [options] ["> <target>" ...]')
+            print('    Example: search "help" -t system')
+            print('    Type "search -h" for every search.py option.')
+            return 'keep'
+        label = 'search ' + (search_line if len(search_line) <= 50
+                             else search_line[:47] + '...')
+        op = Op('search', next_request_id(), label=label)
+        if ask(link, op, {'type': 'search', 'line': search_line}) == 'dead':
+            return 'rescan'
+        return 'keep'
     if line == 'shell':
         try:
             if not start_interactive_shell(link):
                 return 'rescan'
         except OSError as e:
             print("[!] Connection lost: {}".format(e))
+            return 'rescan'
+        return 'keep'
+    if (line == 'screenshot-render' or line.startswith('screenshot-render ')
+            or line == 'screenshot_render'
+            or line.startswith('screenshot_render ')):
+        # Silent screenshot every N seconds, shown live in the same browser
+        # viewer a screen share uses.  0.5 s .. 1 h; default 1 s.
+        parts = split_args(line)
+        interval = SCREENSHOT_RENDER_DEFAULT_INTERVAL
+        if len(parts) > 1:
+            parsed = _render_interval(parts[1])
+            if parsed is None:
+                print('[!] Usage: screenshot-render [seconds]  '
+                      '(0.5 - 3600; default 1)')
+                return 'keep'
+            interval = parsed
+        _retire_screenshares(link)
+        viewer = BrowserViewer()
+        try:
+            viewer.start()
+        except Exception as e:
+            print("[!] Could not start the local viewer: {}".format(e))
+            return 'keep'
+        op = Op('screenshare', next_request_id(), label='screenshot-render')
+        op.viewer = viewer
+        viewer.on_stop = op.ask_stop       # the page's Stop button is instant
+        op.render = True
+        print("[+] Screenshot render: one silent picture every {:g}s.".format(
+            interval))
+        print("[+] Waiting for the first picture from the client...")
+        status = ask(link, op, {'type': 'screenshot_render',
+                                'interval': interval})
+        if status == 'dead':
+            viewer.stop()
             return 'rescan'
         return 'keep'
     if line == 'screenshare' or line.startswith('screenshare '):
@@ -7496,6 +7604,7 @@ def _serve_one_command(link, line):
         op = Op('screenshare', next_request_id(), label='screenshare')
         op.seconds = seconds
         op.viewer = viewer
+        viewer.on_stop = op.ask_stop       # the page's Stop button is instant
         request = {'type': 'screenshare'}
         if fps:
             request['fps'] = fps
@@ -8651,7 +8760,7 @@ dispatch table the terminal prompt uses."""
                 'download-folder', 'upload', 'uploaddir', 'upload-dir',
                 'uploadfolder', 'upload-folder', 'upex', 'persist',
                 'unpersist', 'screenshot', 'screenshare', 'shell', 'cancel',
-                'exit', 'quit', 'show')
+                'search', 'exit', 'quit', 'show')
     if head in specials or line.rstrip().endswith('&'):
         return _serve_one_command(link, line)
     _gui_run_client_command(link, line)
@@ -8865,6 +8974,18 @@ class _QuietOp(Op):
             return self._frame(msg)
         if not self._is_mine(msg):
             return False
+        if mtype == 'search_chunk':
+            data = msg.get('data', '')
+            if isinstance(data, str) and data:
+                if self.result is None or self.result[0] != 'output':
+                    self.result = ('output', '')
+                self.result = ('output', self.result[1] + data)
+            return True
+        if mtype == 'search_done':
+            code = msg.get('exit_code')
+            self.succeeded = not (isinstance(code, int) and code != 0)
+            self.done.set()
+            return True
         if mtype in ('transfer_progress', 'transfer_begin', 'transfer_entries',
                      'transfer_file_begin', 'transfer_chunk',
                      'transfer_file_end', 'transfer_abort', 'transfer_end'):
@@ -9698,11 +9819,21 @@ def _gui_active_viewer():
     return best.viewer if best is not None else None
 
 
-def gui_screen_start(fps=None):
+def gui_screen_start(fps=None, interval=None):
     """Start a screen share the same way the terminal 'screenshare' command
-    does; the browser watches /api/screen/stream (usually in its own tab)."""
+    does; the browser watches /api/screen/stream (usually in its own tab).
+
+    ``interval`` selects screenshot-render mode: one silent picture every N
+    seconds instead of a live fps stream.  Both modes share the same viewer
+    and the same client-side frame pipeline."""
     if GUI_STATE is None:
         return {'ok': False, 'error': 'the GUI is not running'}
+    render_seconds = None
+    if interval is not None:
+        render_seconds = _render_interval(interval)
+        if render_seconds is None:
+            return {'ok': False, 'error': 'the interval must be between '
+                                          '0.5 and 3600 seconds'}
     link, error = _gui_active_link()
     if link is None:
         return {'ok': False, 'error': error}
@@ -9721,22 +9852,28 @@ def gui_screen_start(fps=None):
                 _gui_note('[!] GUI screen share: could not start the viewer: '
                           '{}'.format(exc))
                 return
-            op = _QuietOp('screenshare', next_request_id(),
-                          label='GUI screenshare')
+            label = ('GUI screenshot render' if render_seconds is not None
+                     else 'GUI screenshare')
+            op = _QuietOp('screenshare', next_request_id(), label=label)
             op.viewer = viewer
+            viewer.on_stop = op.ask_stop   # the page's Stop button is instant
             op.background = True
             GUI_STATE.screen_op = op
-            request = {'type': 'screenshare'}
-            # fps is parsed defensively: anything that is not a positive
-            # integer simply means "let the client pick its default rate".
-            # (The old code crashed the worker here and the released lock
-            # left the dashboard refusing every later click.)
-            try:
-                fps_value = int(fps)
-                if fps_value > 0:
-                    request['fps'] = fps_value
-            except (TypeError, ValueError):
-                pass
+            if render_seconds is not None:
+                request = {'type': 'screenshot_render',
+                           'interval': render_seconds}
+            else:
+                request = {'type': 'screenshare'}
+                # fps is parsed defensively: anything that is not a positive
+                # integer simply means "let the client pick its default rate".
+                # (The old code crashed the worker here and the released lock
+                # left the dashboard refusing every later click.)
+                try:
+                    fps_value = int(fps)
+                    if fps_value > 0:
+                        request['fps'] = fps_value
+                except (TypeError, ValueError):
+                    pass
             try:
                 link.add(op)
                 link.send(request)
@@ -9745,15 +9882,25 @@ def gui_screen_start(fps=None):
                 viewer.stop()
                 _gui_note('[!] GUI screen share: the session connection is gone.')
                 return
-            _gui_note('[+] GUI screen share started on session {} - open the '
-                      'Screen tab.'.format(link.number))
+            if render_seconds is not None:
+                _gui_note('[+] GUI screenshot render started on session {} '
+                          '(every {:g}s) - open the Screen tab.'.format(
+                              link.number, render_seconds))
+            else:
+                _gui_note('[+] GUI screen share started on session {} - open '
+                          'the Screen tab.'.format(link.number))
             GUI_STATE.publish({'kind': 'open_screen'})
-            while not op.done.is_set() and not link.dead:
-                time.sleep(0.4)
+            # Block on the op instead of polling: a 1 h render would otherwise
+            # wake this worker 2.5 times a second for an hour for nothing.
+            while not link.dead and not op.done.wait(0.5):
+                pass
             if op.viewer is not None:
                 op.viewer.stop()
                 op.viewer = None
-            _gui_note('[+] GUI screen share ended.')
+            if render_seconds is not None:
+                _gui_note('[+] GUI screenshot render ended.')
+            else:
+                _gui_note('[+] GUI screen share ended.')
         except Exception as exc:               # never die silently holding state
             try:
                 if op is not None and op.viewer is not None:
@@ -9844,6 +9991,26 @@ def gui_cancel_transfer(serial=None, gui_id=None):
         return {'ok': False, 'error': str(exc)}
     _gui_note('[+] GUI stop requested: {}'.format(target.label))
     return {'ok': True, 'message': 'stop requested'}
+
+
+def _relay_mjpeg(read_chunk, write, stop_check):
+    """Copy an MJPEG stream, surviving idle gaps longer than a socket timeout.
+
+    ``read_chunk(n)`` returns bytes (b'' at EOF) and may raise socket.timeout
+    when the upstream is idle - which a screenshot-render with an interval
+    above 20 s does on purpose.  An idle timeout is not an error: poll
+    ``stop_check()`` and keep waiting, so the browser tab stays connected.
+    Other OSErrors propagate to the caller."""
+    while True:
+        try:
+            chunk = read_chunk(65536)
+        except socket.timeout:
+            if stop_check():
+                return
+            continue
+        if not chunk:
+            return
+        write(chunk)
 
 
 class _GuiServer(getattr(http_server, 'ThreadingHTTPServer',
@@ -10020,6 +10187,10 @@ class _GuiRequestHandler(http_server.BaseHTTPRequestHandler):
         except Exception as exc:
             return self._json(502, {'error': 'the viewer relay failed: '
                                             '{}'.format(exc)})
+        # read1() returns as soon as the viewer flushes one frame; a plain
+        # read(N) waits for N bytes, which would batch a slow screenshot
+        # render (and a 12 fps share) into an extra frame of latency.
+        read_chunk = getattr(upstream, 'read1', None) or upstream.read
         try:
             self.send_response(200)
             self.send_header('Content-Type',
@@ -10030,12 +10201,13 @@ class _GuiRequestHandler(http_server.BaseHTTPRequestHandler):
             self.send_header('Connection', 'close')
             self.end_headers()
             self.close_connection = True
-            while True:
-                chunk = upstream.read(65536)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
+
+            def write_chunk(data):
+                self.wfile.write(data)
                 self.wfile.flush()
+
+            _relay_mjpeg(read_chunk, write_chunk,
+                         lambda: viewer.stop_requested)
         except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
             pass
         finally:
@@ -10131,6 +10303,15 @@ class _GuiRequestHandler(http_server.BaseHTTPRequestHandler):
             return
         if path == '/api/screen/start':
             result = gui_screen_start((data or {}).get('fps'))
+            self._json(200 if result.get('ok') else 409, result)
+            return
+        if path == '/api/render/start':
+            # An explicit {"interval": null} must still start a render, not a
+            # normal 12 fps share: gui_screen_start(None) is the share path.
+            raw_interval = (data or {}).get('interval')
+            if raw_interval is None:
+                raw_interval = SCREENSHOT_RENDER_DEFAULT_INTERVAL
+            result = gui_screen_start(interval=raw_interval)
             self._json(200 if result.get('ok') else 409, result)
             return
         if path == '/api/screen/stop':
@@ -10389,6 +10570,13 @@ _GUI_PAGE_HTML += r"""<body>
       <h2>One-click actions</h2>
       <button class="wide" id="btn-shot">📸 Screenshot</button>
       <button class="wide" id="btn-screen">🖥 Screen share (opens a tab)</button>
+      <div class="row" style="gap:8px; align-items:center; margin:6px 0;">
+        <span class="dim">Screenshot render every</span>
+        <input type="number" id="renderiv" value="1" min="0.5" max="3600"
+               step="0.5" style="width:82px;">
+        <span class="dim">s (0.5-3600)</span>
+      </div>
+      <button class="wide" id="btn-render">🎞 Screenshot render (opens a tab)</button>
       <button class="wide" id="btn-upload">⬆ Upload file(s)…</button>
       <button class="wide" id="btn-uploaddir">🗂 Upload a whole folder…</button>
       <button class="wide" id="btn-upex">🚀 Upload &amp; execute (upex)…</button>
@@ -10498,7 +10686,9 @@ _GUI_PAGE_HTML += r"""<body>
           the terminal below and type — Enter runs the command on the active
           session, ↑/↓ walks the history, Tab completes, Ctrl+L clears.
           <b>shell</b> here opens the interactive shell in the Shell tab;
-          <b>screenshare</b> opens the live tab.</p>
+          <b>screenshare</b> opens the live tab, and
+          <b>screenshot-render &lt;seconds&gt;</b> opens a silent
+          one-picture-per-N-seconds view in the same tab.</p>
         <div class="toolbar">
           <button class="key" data-cmd="session">session</button>
           <button class="key" data-cmd="jobs">jobs</button>
@@ -10858,6 +11048,22 @@ _GUI_PAGE_HTML += r"""<script>
         toast('Share already running — opened the tab');
       } else {
         toast((r && r.error) || 'could not start the screen share', 'bad');
+      }
+    });
+  });
+
+  $('btn-render').addEventListener('click', function () {
+    var iv = parseFloat(($('renderiv') || {}).value || '1');
+    if (!(iv > 0)) iv = 1;
+    post('/api/render/start', { interval: iv }).then(function (r) {
+      if (r && r.ok) {
+        toast('Screenshot render starting - opening the live tab...');
+        window.open('/screen' + qs, 'cmonscreen');
+      } else if (r && /already running/.test(r.error || '')) {
+        window.open('/screen' + qs, 'cmonscreen');
+        toast('A stream is already running - opened the tab');
+      } else {
+        toast((r && r.error) || 'could not start the screenshot render', 'bad');
       }
     });
   });

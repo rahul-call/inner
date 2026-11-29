@@ -6,10 +6,16 @@
 #                   Ctrl+B background / Ctrl+Z kill, queued requests answered,
 #                   floods cut off not killed)
 
+from __future__ import annotations
+
+import argparse
 import atexit
 import base64
 import codecs
 import contextlib
+import ctypes
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from collections import deque
 import errno
 import hashlib
@@ -17,12 +23,15 @@ import importlib.util
 import io
 import ipaddress
 import json
+import mmap
+import multiprocessing as mp
 import os
 import platform
 import queue
 import re
 import secrets
 import select
+import shlex
 import shutil
 import signal
 import socket
@@ -34,6 +43,7 @@ import sys
 import tempfile
 import threading
 import time
+from typing import Iterable, Iterator, Sequence
 from urllib.parse import quote, urlsplit
 
 # ---------------------------------------------------------------------------
@@ -52,7 +62,7 @@ http = 'http'
 https = 'https'
 connection_type = auto         # <- auto / https / http / tcp
 
-DEFAULT_IP = 'https://omarchy.taile8340b.ts.net'
+DEFAULT_IP = 'https://mxxxxxxxxxxxxxxxxx40b.ts.net'
 DEFAULT_PORT = 4444
 RETRY_DELAY = 1               # seconds between reconnect attempts
 CONNECT_TIMEOUT = 3           # seconds a TCP connect may take before we retry
@@ -96,6 +106,11 @@ SCREEN_SEND_TIMEOUT = 30      # seconds a send may stall before we give up
 SCREEN_DEFAULT_FPS = 12       # default pace; a share must not flood a tunnel
 FRAME_ACK_WINDOW = 2          # max frames in flight when the controller acks
 FRAME_ACK_STALL = 6.0         # no ack for this long -> continue (old controller)
+# screenshot-render: one silent picture every N seconds (0.5 s .. 1 h).  The
+# controller clamps too; the client clamps again so a hand-written request can
+# never spin a capture loop or sleep for days.
+SCREENSHOT_RENDER_MIN_INTERVAL = 0.5
+SCREENSHOT_RENDER_MAX_INTERVAL = 3600.0
 # One stable id per client process.  The controller uses it to recognise a
 # reconnect of the same machine, keep its session number and replace the old
 # (possibly half-dead) link immediately instead of opening an inactive session.
@@ -3071,14 +3086,21 @@ def _wait_frame_credit(stop_event):
 
 
 def _sleep_until(deadline, stop_event):
-    """Sleep to an absolute monotonic deadline, waking quickly for Stop."""
+    """Sleep to an absolute monotonic deadline, waking instantly for Stop.
+
+    A screenshot-render interval can be minutes long.  The old 50 ms poll was
+    pure waste at that scale, so a real ``Event.wait()`` blocks once (a futex,
+    no CPU) and is still woken the moment Ctrl+Z/Ctrl+B sets the stop event.
+    The 12 fps share path behaves the same, with a tighter stop latency."""
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return True
-        if stop_event is not None and stop_event.is_set():
+        if stop_event is None:
+            time.sleep(remaining)
+            return True
+        if stop_event.wait(remaining):
             return False
-        time.sleep(min(0.05, remaining))
 
 
 def _send_frame(conn, jpeg):
@@ -3095,21 +3117,61 @@ def _send_frame(conn, jpeg):
         _send_chunked(conn, jpeg)
 
 
-def stream_screen(conn, fps=None, stop_event=None, req_id=None):
+def _stream_interval(fps, interval):
+    """Turn a request's pacing into seconds between frames.
+
+    ``interval`` (screenshot-render) is a number of seconds and wins when it
+    is valid.  The legacy ``fps`` value keeps its exact old meaning (1..60
+    frames per second), so a normal screen share cannot change behaviour.
+    None/invalid/garbage means "use the default share pace"."""
+    if interval is not None:
+        try:
+            value = float(interval)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0:
+            return max(SCREENSHOT_RENDER_MIN_INTERVAL,
+                       min(value, SCREENSHOT_RENDER_MAX_INTERVAL))
+    if fps:
+        try:
+            value = float(fps)                  # "2.5" is valid, not just "2"
+            return 1.0 / max(1.0, min(value, 60.0))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _render_interval(value):
+    """Validate a screenshot_render request's interval (seconds).
+
+    A missing / non-numeric / zero / negative / NaN value becomes the 1 s
+    default and is clamped to 0.5..3600 s.  This keeps the request in render
+    mode and paced even if it was hand-written or came from an older
+    controller; it can never become a 12 fps share or a 0-interval loop."""
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    if not (seconds > 0):           # also rejects NaN
+        return 1.0
+    return max(SCREENSHOT_RENDER_MIN_INTERVAL,
+               min(seconds, SCREENSHOT_RENDER_MAX_INTERVAL))
+
+
+def stream_screen(conn, fps=None, stop_event=None, req_id=None, interval=None):
     """Capture this machine's screen and stream it to the controller as JPEG
     frames until stop_event is set or the connection breaks.
 
     This runs in its own thread, so the controller can keep sending commands
     while the screen is shared (that is what its Ctrl+B/'jobs' feature is for).
     The final message carries the id of the request that started the stream,
-    so the controller knows exactly which operation ended."""
-    interval = None
-    if fps:
-        try:
-            value = float(fps)                  # "2.5" is valid, not just "2"
-            interval = 1.0 / max(1.0, min(value, 60.0))
-        except (TypeError, ValueError):
-            interval = None
+    so the controller knows exactly which operation ended.
+
+    ``interval`` is the screenshot-render mode: one silent picture every N
+    seconds (clamped to 0.5..3600).  Everything else - JPEG frames, acks,
+    pacing, adaptive quality - is the same pipeline as a live share."""
+    render_mode = interval is not None
+    interval = _stream_interval(fps, interval)
 
     failed = False
     last_size = None
@@ -3203,9 +3265,10 @@ def stream_screen(conn, fps=None, stop_event=None, req_id=None):
         _stream_ack_end(req_id)
 
     if not failed:
+        note = ('[client] screenshot render stopped' if render_mode
+                else '[client] screen share stopped')
         try:
-            send_msg(conn, {'type': 'output', 'id': req_id,
-                            'data': '[client] screen share stopped'})
+            send_msg(conn, {'type': 'output', 'id': req_id, 'data': note})
         except OSError:
             pass
 
@@ -3235,10 +3298,10 @@ def stop_stream(wait=1.5):
     return True
 
 
-def _stream_worker(conn, fps, stop_event, req_id):
-    """Thread body for one screen share."""
+def _stream_worker(conn, fps, stop_event, req_id, interval=None):
+    """Thread body for one screen share or one screenshot-render stream."""
     try:
-        stream_screen(conn, fps, stop_event, req_id)
+        stream_screen(conn, fps, stop_event, req_id, interval=interval)
     except Exception as e:
         print('[!] screen share stopped: {}'.format(e))
         # A frame/JSON write can fail after a partial payload. The control
@@ -5613,6 +5676,2378 @@ def run_upex(conn, msg, current_dir, req_id=None, job=None):
         return 'upex: {}'.format(error), False, 1
     return _upex_execute_attempts(
         conn, req_id, current_dir, plan['attempts'], job)
+
+
+# ---------------------------------------------------------------------------
+# Python 3.9 compatibility shim for the embedded search engine.
+# search.py is copied verbatim and declares its dataclasses with slots=True,
+# which only exists on Python 3.10+.  client.py still supports 3.9, so on 3.9
+# drop the slots optimisation instead of failing to import the whole client.
+# Nothing else in client.py uses dataclass(slots=True).
+# ---------------------------------------------------------------------------
+if sys.version_info < (3, 10):            # pragma: no cover - 3.9 only
+    import dataclasses as _dataclasses
+
+    _dataclass_310 = _dataclasses.dataclass
+
+    def _dataclass_39(*args, **kwargs):
+        kwargs.pop('slots', None)          # slots= is a 3.10 keyword
+        return _dataclass_310(*args, **kwargs)
+
+    _dataclasses.dataclass = _dataclass_39
+
+
+# ---------------------------------------------------------------------------
+# Constants & Tunables
+# ---------------------------------------------------------------------------
+
+SMALL_FILE_THRESHOLD = 256 * 1024          # 256 KiB: single os.read() syscall
+MMAP_FILE_THRESHOLD = 128 * 1024 * 1024    # 128 MiB: zero-copy mmap
+STREAM_CHUNK_SIZE = 8 * 1024 * 1024        # 8 MiB: streaming chunk size
+LOWER_CHUNK_SIZE = 4 * 1024 * 1024         # 4 MiB: L3-cache chunk size for -i mmap scan
+MAX_LINE_CARRY = 16 * 1024 * 1024          # 16 MiB: cap carry-over on huge binary/minified lines
+BINARY_PROBE_BYTES = 8192                  # Header bytes inspected for NUL heuristic
+MAX_DISPLAY_LINE_CHARS = 300               # Snippet length cap for gigantic lines
+MIN_MULTIPROC_FILES = 128                  # Above this count on fork OS, fan out across processes
+MIN_MULTIPROC_BYTES = 8 * 1024 * 1024      # Or above 8 MiB total queued size
+MIN_SPAWN_FILES = 300                      # Higher threshold on spawn OS (Windows/macOS)
+MIN_SPAWN_BYTES = 24 * 1024 * 1024         # 24 MiB threshold on spawn OS
+WORKER_BATCH_FILES = 64                    # Files per IPC batch
+WORKER_BATCH_BYTES = 4 * 1024 * 1024       # Target bytes per IPC batch
+FIND_FASTPATH_MAX_PATTERNS = 16            # C bytes.find threshold when patterns lack shared prefix
+
+# Pseudo-filesystems / virtual directories skipped during `> system` / `> all`
+# because reading device nodes or /proc/kcore / /sys hardware registers can hang
+# indefinitely or read petabytes of virtual memory.
+VIRTUAL_ROOT_DIRS = frozenset({"/proc", "/sys", "/dev"})
+VIRTUAL_FS_TYPES = frozenset({
+    "proc", "sysfs", "devtmpfs", "devpts", "devfs", "cgroup", "cgroup2",
+    "pstore", "bpf", "tracefs", "debugfs", "configfs", "securityfs",
+    "selinuxfs", "functionfs", "nsfs", "sockfs", "pipefs", "anon_inodefs",
+    "efivarfs", "fusectl", "fuse.portal", "fuse.gvfsd-fuse",
+    "hugetlbfs", "mqueue", "autofs", "rpc_pipefs", "binfmt_misc",
+})
+# Known dangerous/infinite virtual files even when --virtual or explicit /proc dir
+DANGEROUS_VIRTUAL_PATHS = frozenset({
+    "/proc/kcore", "/proc/kmsg", "/proc/kallsyms", "/proc/vmcore",
+    "/proc/kpagecgroup", "/proc/kpagecount", "/proc/kpageflags",
+})
+DANGEROUS_PROC_SUFFIXES = (
+    "/mem", "/pagemap", "/clear_refs", "/kpagecount", "/kpageflags",
+)
+
+
+# ---------------------------------------------------------------------------
+# Terminal Colors & Sanitization
+# ---------------------------------------------------------------------------
+
+class Palette:
+    def __init__(self, enabled: bool) -> None:
+        if enabled:
+            self.RESET = "\033[0m"
+            self.BOLD = "\033[1m"
+            self.DIM = "\033[2m"
+            self.CYAN = "\033[36m"
+            self.GREEN = "\033[32m"
+            self.YELLOW = "\033[33m"
+            self.MAGENTA = "\033[35m"
+            self.RED = "\033[31m"
+        else:
+            self.RESET = ""
+            self.BOLD = ""
+            self.DIM = ""
+            self.CYAN = ""
+            self.GREEN = ""
+            self.YELLOW = ""
+            self.MAGENTA = ""
+            self.RED = ""
+
+
+_CTRL_TRANS = str.maketrans({
+    c: f"\\x{c:02x}"
+    for c in list(range(0x00, 0x20)) + [0x7F]
+    if c != 0x09  # preserve tab
+})
+
+
+def sanitize_text(s: str) -> str:
+    """Escape ASCII control characters so terminal output never corrupts."""
+    return s.translate(_CTRL_TRANS)
+
+
+def format_line_snippet(line_text: str, match_spans: list[tuple[int, int]] | None = None) -> str:
+    """Clean and bound long lines around the first match for readable output."""
+    cleaned = sanitize_text(line_text)
+    if len(cleaned) <= MAX_DISPLAY_LINE_CHARS:
+        return cleaned
+    if match_spans:
+        start_idx = max(0, match_spans[0][0] - 80)
+    else:
+        start_idx = 0
+    end_idx = min(len(cleaned), start_idx + MAX_DISPLAY_LINE_CHARS)
+    prefix = "..." if start_idx > 0 else ""
+    suffix = "..." if end_idx < len(cleaned) else ""
+    return f"{prefix}{cleaned[start_idx:end_idx]}{suffix}"
+
+
+def extract_line_snippet(
+    buf: bytes | bytearray | mmap.mmap,
+    ls: int,
+    le: int,
+    rel_hit: int = 0,
+    match_len: int = 0,
+) -> str:
+    """
+    Extract and sanitize a bounded snippet from buf[ls:le] in O(1) memory/time
+    even on multi-megabyte minified lines, aligned on UTF-8 boundaries.
+    """
+    if le > ls and buf[le - 1] == 13:  # strip trailing '\r'
+        le -= 1
+    line_len = le - ls
+    if line_len <= 1024:
+        decoded = bytes(buf[ls:le]).decode("utf-8", errors="replace")
+        spans = [(rel_hit, rel_hit + match_len)] if match_len else None
+        return format_line_snippet(decoded, spans)
+
+    win_start = max(ls, ls + rel_hit - 120)
+    win_end = min(le, win_start + 360)
+    if win_start > ls:
+        for _ in range(3):
+            if win_start < win_end and (buf[win_start] & 0xC0) == 0x80:
+                win_start += 1
+            else:
+                break
+    if win_end < le:
+        for _ in range(3):
+            if win_end < le and (buf[win_end] & 0xC0) == 0x80:
+                win_end += 1
+            else:
+                break
+
+    cleaned = sanitize_text(bytes(buf[win_start:win_end]).decode("utf-8", errors="replace"))
+    if len(cleaned) > MAX_DISPLAY_LINE_CHARS:
+        cleaned = cleaned[:MAX_DISPLAY_LINE_CHARS]
+    prefix = "..." if win_start > ls else ""
+    suffix = "..." if win_end < le else ""
+    return f"{prefix}{cleaned}{suffix}"
+
+
+# ---------------------------------------------------------------------------
+# Competitive Programming Core: Aho-Corasick Automaton + Prefix-Trie Regex
+# ---------------------------------------------------------------------------
+
+class AhoCorasick:
+    """
+    Multi-pattern Aho-Corasick Automaton with BFS failure links and compressed
+    dictionary output links.
+
+    Complexity:
+      - Build:  O(sum(|P_i|))
+      - Search: O(N + Z), where N = text length, Z = total match occurrences
+    """
+
+    __slots__ = ("patterns", "goto", "fail", "out_id", "dict_link")
+
+    def __init__(self, patterns: Sequence[bytes | str]) -> None:
+        self.patterns: tuple[bytes | str, ...] = tuple(patterns)
+        self.goto: list[dict[int | str, int]] = [{}]
+        self.fail: list[int] = [0]
+        self.out_id: list[int] = [-1]     # pattern index ending at this node, or -1
+        self.dict_link: list[int] = [0]   # nearest suffix node with a pattern match
+
+        for idx, pat in enumerate(self.patterns):
+            if not pat:
+                continue
+            node = 0
+            for ch in pat:
+                nxt = self.goto[node].get(ch)
+                if nxt is None:
+                    nxt = len(self.goto)
+                    self.goto[node][ch] = nxt
+                    self.goto.append({})
+                    self.fail.append(0)
+                    self.out_id.append(-1)
+                    self.dict_link.append(0)
+                node = nxt
+            if self.out_id[node] == -1:
+                self.out_id[node] = idx
+
+        # BFS to construct failure links and compressed dictionary links
+        q: deque[int] = deque()
+        for ch, nxt in self.goto[0].items():
+            self.fail[nxt] = 0
+            self.dict_link[nxt] = 0
+            q.append(nxt)
+
+        while q:
+            u = q.popleft()
+            f_u = self.fail[u]
+            for ch, v in self.goto[u].items():
+                f = f_u
+                while f != 0 and ch not in self.goto[f]:
+                    f = self.fail[f]
+                f = self.goto[f].get(ch, 0)
+                self.fail[v] = f
+                self.dict_link[v] = f if self.out_id[f] != -1 else self.dict_link[f]
+                q.append(v)
+
+    def match_pattern_indices(self, text: bytes | str) -> list[int]:
+        """Return deduplicated list of matching pattern indices in O(|text| + matches)."""
+        if not self.patterns or not text:
+            return []
+        found_mask: set[int] = set()
+        goto = self.goto
+        fail = self.fail
+        out_id = self.out_id
+        dict_link = self.dict_link
+        total_pats = len(self.patterns)
+
+        state = 0
+        for ch in text:
+            while state != 0 and ch not in goto[state]:
+                state = fail[state]
+            state = goto[state].get(ch, 0)
+            if out_id[state] != -1:
+                found_mask.add(out_id[state])
+            d = dict_link[state]
+            while d != 0:
+                found_mask.add(out_id[d])
+                d = dict_link[d]
+            if len(found_mask) == total_pats:
+                break
+
+        if not found_mask:
+            return []
+        return sorted(found_mask)
+
+
+def _common_prefix_len(patterns: Sequence[bytes]) -> int:
+    """Return length of longest common byte prefix across all patterns."""
+    if len(patterns) <= 1:
+        return len(patterns[0]) if patterns else 0
+    first = patterns[0]
+    plen = len(first)
+    for pat in patterns[1:]:
+        if len(pat) < plen:
+            plen = len(pat)
+        for i in range(plen):
+            if pat[i] != first[i]:
+                plen = i
+                break
+        if plen == 0:
+            return 0
+    return plen
+
+
+def build_trie_regex_bytes(patterns: Sequence[bytes]) -> bytes:
+    """
+    Build a prefix-factored regex from literal byte patterns.
+    Example: [b'hello', b'help', b'world'] -> b'hel(?:lo|p)|world'
+    Collapses linear chains iteratively to avoid recursion depth limits and
+    enables CPython SRE shared-prefix fastsearch optimization.
+    """
+    trie: dict[int, dict] = {}
+    end_marker = -1
+    for pat in patterns:
+        node = trie
+        for b in pat:
+            node = node.setdefault(b, {})
+        node[end_marker] = {}
+
+    def emit(node: dict) -> bytes:
+        parts: list[bytes] = []
+        while True:
+            has_end = end_marker in node
+            children = [(k, v) for k, v in node.items() if k != end_marker]
+            if not children:
+                return b"".join(parts)
+            if len(children) == 1 and not has_end:
+                b, sub = children[0]
+                parts.append(re.escape(bytes((b,))))
+                node = sub
+                continue
+            alts = [re.escape(bytes((b,))) + emit(sub) for b, sub in children]
+            body = b"|".join(alts)
+            parts.append(b"(?:" + body + (b")?" if has_end else b")"))
+            return b"".join(parts)
+
+    if not trie:
+        return b"(?!)"
+    top_alts = [re.escape(bytes((b,))) + emit(sub) for b, sub in trie.items() if b != end_marker]
+    return b"|".join(top_alts)
+
+
+def build_trie_regex_str(patterns: Sequence[str]) -> str:
+    """Prefix-factored Unicode str regex for non-ASCII case-insensitive matching."""
+    trie: dict[str, dict] = {}
+    end_marker = ""
+    for pat in patterns:
+        node = trie
+        for ch in pat:
+            node = node.setdefault(ch, {})
+        node[end_marker] = {}
+
+    def emit(node: dict) -> str:
+        parts: list[str] = []
+        while True:
+            has_end = end_marker in node
+            children = [(k, v) for k, v in node.items() if k != end_marker]
+            if not children:
+                return "".join(parts)
+            if len(children) == 1 and not has_end:
+                ch, sub = children[0]
+                parts.append(re.escape(ch))
+                node = sub
+                continue
+            alts = [re.escape(ch) + emit(sub) for ch, sub in children]
+            body = "|".join(alts)
+            parts.append(f"(?:{body})?" if has_end else f"(?:{body})")
+            return "".join(parts)
+
+    top_alts = [re.escape(ch) + emit(sub) for ch, sub in trie.items() if ch != end_marker]
+    return "|".join(top_alts) if top_alts else "(?!)"
+
+
+# ---------------------------------------------------------------------------
+# Pattern Matcher
+# ---------------------------------------------------------------------------
+
+class PatternMatcher:
+    """
+    Hybrid search engine:
+      - Fast C-level prefilter & exact line attribution:
+          * Case-sensitive (or digit/symbol -i) <= 16 patterns without shared >=2B prefix:
+            Active-offset C Two-Way / Boyer-Moore via buffer.find() in O(N) total
+          * Shared >=2B prefix or > 16 patterns:
+            Prefix-Trie compiled bytes regex (triggers SRE_INFO_PREFIX fastsearch)
+          * Case-insensitive ASCII with letters:
+            Fast C bytes.lower() + plain bytes.find() / plain trie regex (5-15x faster than re.IGNORECASE)
+          * Case-insensitive Unicode:
+            Prefix-Trie compiled str regex (re.IGNORECASE)
+      - Exact multi-pattern attribution on matching lines & file/folder names:
+          * Aho-Corasick Automaton (or C `in` check on long lines)
+    """
+
+    def __init__(
+        self,
+        queries: Sequence[str],
+        ignore_case: bool = False,
+        exact_space: bool = False,
+    ) -> None:
+        # Deduplicate queries preserving user order.
+        # By default strip accidental leading/trailing spaces (" hello " -> "hello")
+        # unless exact_space=True (-W / --exact-space) or the query is pure whitespace.
+        seen: set[str] = set()
+        unique_queries: list[str] = []
+        for raw_q in queries:
+            if not raw_q:
+                continue
+            q = raw_q if exact_space else (raw_q.strip() or raw_q)
+            key = q.casefold() if ignore_case else q
+            if key not in seen:
+                seen.add(key)
+                unique_queries.append(q)
+
+        self.queries: tuple[str, ...] = tuple(unique_queries)
+        self.ignore_case = ignore_case
+        self.patterns_bytes: tuple[bytes, ...] = tuple(q.encode("utf-8") for q in self.queries)
+        self.max_pattern_len: int = max((len(p) for p in self.patterns_bytes), default=0)
+        self.all_ascii: bool = all(q.isascii() for q in self.queries)
+        self.has_newline_in_pattern: bool = any(b"\n" in p or b"\r" in p for p in self.patterns_bytes)
+
+        if ignore_case:
+            lowered_str = [q.casefold() for q in self.queries]
+            self.name_ac = AhoCorasick(lowered_str)
+            if self.all_ascii:
+                has_ascii_letters = any(
+                    65 <= b <= 90 or 97 <= b <= 122
+                    for p in self.patterns_bytes
+                    for b in p
+                )
+                self.scan_patterns_bytes: tuple[bytes, ...] = tuple(p.lower() for p in self.patterns_bytes)
+                self.use_lower_fastpath: bool = has_ascii_letters
+                self.line_ac_bytes: AhoCorasick | None = AhoCorasick(self.scan_patterns_bytes)
+                self.line_ac_str: AhoCorasick | None = None
+                self.str_regex = None
+                shared_pref = _common_prefix_len(self.scan_patterns_bytes)
+                if not self.has_newline_in_pattern and (
+                    len(self.scan_patterns_bytes) <= FIND_FASTPATH_MAX_PATTERNS
+                    and not (len(self.scan_patterns_bytes) > 1 and shared_pref >= 2)
+                ):
+                    self.use_find_fastpath = True
+                    self.byte_regex = None
+                else:
+                    self.use_find_fastpath = False
+                    self.byte_regex = re.compile(
+                        build_trie_regex_bytes(self.scan_patterns_bytes),
+                        re.DOTALL,
+                    )
+            else:
+                self.scan_patterns_bytes = ()
+                self.use_lower_fastpath = False
+                self.line_ac_bytes = None
+                self.line_ac_str = AhoCorasick(lowered_str)
+                self.use_find_fastpath = False
+                self.byte_regex = None
+                self.str_regex = re.compile(
+                    build_trie_regex_str(self.queries),
+                    re.IGNORECASE | re.DOTALL,
+                )
+        else:
+            self.name_ac = AhoCorasick(self.queries)
+            self.scan_patterns_bytes = self.patterns_bytes
+            self.use_lower_fastpath = False
+            self.line_ac_bytes = AhoCorasick(self.patterns_bytes)
+            self.line_ac_str = None
+            self.str_regex = None
+            shared_pref = _common_prefix_len(self.patterns_bytes)
+            if not self.has_newline_in_pattern and (
+                len(self.patterns_bytes) <= FIND_FASTPATH_MAX_PATTERNS
+                and not (len(self.patterns_bytes) > 1 and shared_pref >= 2)
+            ):
+                self.use_find_fastpath = True
+                self.byte_regex = None
+            else:
+                self.use_find_fastpath = False
+                self.byte_regex = re.compile(
+                    build_trie_regex_bytes(self.patterns_bytes),
+                    re.DOTALL,
+                )
+
+    def match_name(self, name: str) -> list[str]:
+        """Return list of original queries matching a file or folder name."""
+        if not name or not self.queries:
+            return []
+        target = name.casefold() if self.ignore_case else name
+        idxs = self.name_ac.match_pattern_indices(target)
+        return [self.queries[i] for i in idxs]
+
+    def find_first_offset(self, buf: bytes | bytearray | mmap.mmap, start: int = 0) -> int:
+        """
+        Return byte offset of earliest match >= start, or -1 if none.
+        Note: When use_lower_fastpath is True, caller must pass lowercased bytes
+        (or use find_first_offset_raw).
+        """
+        if self.use_find_fastpath:
+            best = -1
+            n = len(buf)
+            for pat in self.scan_patterns_bytes:
+                end = min(n, best + len(pat) - 1) if best != -1 else n
+                idx = buf.find(pat, start, end)
+                if idx != -1 and (best == -1 or idx < best):
+                    best = idx
+                    if best == start:
+                        return best
+            return best
+
+        if self.byte_regex is not None:
+            m = self.byte_regex.search(buf, start)
+            return m.start() if m is not None else -1
+
+        return -1
+
+    def find_first_offset_raw(self, raw_buf: bytes | bytearray | mmap.mmap, start: int = 0) -> int:
+        """Find first offset in raw (un-lowercased) bytes/mmap (handles -i too)."""
+        if self.use_lower_fastpath:
+            chunk = raw_buf[start:] if isinstance(raw_buf, (bytes, bytearray)) else bytes(raw_buf[start:])
+            idx = self.find_first_offset(chunk.lower(), 0)
+            return (start + idx) if idx != -1 else -1
+        return self.find_first_offset(raw_buf, start)
+
+    def identify_line_queries(self, line_bytes: bytes, already_lowered: bool = False) -> list[str]:
+        """Identify all queries matching a single matched line."""
+        if len(self.queries) == 1:
+            return [self.queries[0]]
+        if self.line_ac_bytes is not None:
+            target = line_bytes if (already_lowered or not self.use_lower_fastpath) else line_bytes.lower()
+            if len(target) > 4096:
+                return [
+                    q for pat, q in zip(self.scan_patterns_bytes, self.queries)
+                    if pat in target
+                ]
+            idxs = self.line_ac_bytes.match_pattern_indices(target)
+            if idxs:
+                return [self.queries[i] for i in idxs]
+            return []
+        # Unicode case-insensitive fallback
+        text = line_bytes.decode("utf-8", errors="replace").casefold()
+        assert self.line_ac_str is not None
+        idxs = self.line_ac_str.match_pattern_indices(text)
+        return [self.queries[i] for i in idxs]
+
+
+# ---------------------------------------------------------------------------
+# Search Options & Results
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True, slots=True)
+class SearchOptions:
+    ignore_case: bool = False
+    exact_space: bool = False
+    follow_symlinks: bool = False
+    include_binary: bool = False
+    include_hidden: bool = True
+    include_virtual: bool = False
+    max_file_size: int = 0          # 0 = unlimited
+    max_matches_per_file: int = 0   # 0 = unlimited
+    threads_or_procs: int = 0       # 0 = auto
+
+
+@dataclass(slots=True)
+class LineMatch:
+    line_no: int
+    queries: tuple[str, ...]
+    snippet: str
+
+
+@dataclass(slots=True)
+class BinaryMatch:
+    offset: int
+    queries: tuple[str, ...]
+
+
+@dataclass(slots=True)
+class FileScanResult:
+    path: str
+    line_matches: list[LineMatch]
+    binary_match: BinaryMatch | None = None
+    error: str | None = None
+    permission_denied: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Buffer & File Scanning Engine
+# ---------------------------------------------------------------------------
+
+def is_probably_binary(sample: bytes) -> bool:
+    """
+    Detect binary content using NUL byte check while allowing UTF-16 text with BOM.
+    """
+    if b"\x00" not in sample:
+        return False
+    if sample.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return False
+    return True
+
+
+def detect_utf16_bom(sample: bytes) -> str | None:
+    """Return 'utf-16-le' or 'utf-16-be' if sample begins with a UTF-16 BOM, else None."""
+    if sample.startswith(b"\xff\xfe") and not sample.startswith(b"\xff\xfe\x00\x00"):
+        return "utf-16-le"
+    if sample.startswith(b"\xfe\xff"):
+        return "utf-16-be"
+    return None
+
+
+def _count_newlines(buf: bytes | bytearray | mmap.mmap, start: int, end: int) -> int:
+    """Count b'\\n' in buf[start:end], supporting mmap.mmap without huge copies."""
+    if end <= start:
+        return 0
+    if isinstance(buf, (bytes, bytearray)):
+        return buf.count(b"\n", start, end)
+    total = 0
+    pos = start
+    step = 4 * 1024 * 1024
+    while pos < end:
+        nxt = min(end, pos + step)
+        total += bytes(buf[pos:nxt]).count(b"\n")
+        pos = nxt
+    return total
+
+
+def _scan_plain_bytes_buffer(
+    scan_buf: bytes | bytearray | mmap.mmap,
+    orig_buf: bytes | bytearray | mmap.mmap,
+    matcher: PatternMatcher,
+    base_line: int = 1,
+    max_matches: int = 0,
+) -> list[LineMatch]:
+    """
+    Scan `scan_buf` (which equals `orig_buf` or `orig_buf.lower()` when -i is active)
+    and extract exact 1-based line numbers + original-case snippets from `orig_buf`.
+    """
+    matches: list[LineMatch] = []
+    n = len(scan_buf)
+    if n == 0:
+        return matches
+
+    pos = 0
+    line_no = base_line
+    last_nl_pos = 0
+
+    if matcher.use_find_fastpath:
+        pats = matcher.scan_patterns_bytes
+        qs = matcher.queries
+
+        # Ultra-fast single-pattern path
+        if len(pats) == 1:
+            pat = pats[0]
+            plen = len(pat)
+            single_q = (qs[0],)
+            while pos < n:
+                hit = scan_buf.find(pat, pos)
+                if hit == -1:
+                    break
+                ls = scan_buf.rfind(b"\n", 0, hit)
+                ls = 0 if ls == -1 else ls + 1
+                le = scan_buf.find(b"\n", hit)
+                if le == -1:
+                    le = n
+                if ls > last_nl_pos:
+                    line_no += _count_newlines(scan_buf, last_nl_pos, ls)
+                    last_nl_pos = ls
+                matches.append(LineMatch(
+                    line_no=line_no,
+                    queries=single_q,
+                    snippet=extract_line_snippet(orig_buf, ls, le, hit - ls, plen),
+                ))
+                if max_matches and len(matches) >= max_matches:
+                    break
+                pos = le + 1
+            return matches
+
+        # Multi-pattern O(N) active-offset tracking (never rescans unmatched tail)
+        active: list[tuple[bytes, str, int]] = []
+        for pat, q in zip(pats, qs):
+            h = scan_buf.find(pat, 0)
+            if h != -1:
+                active.append((pat, q, h))
+        if not active:
+            return matches
+
+        while active:
+            best_item = min(active, key=lambda it: it[2])
+            hit = best_item[2]
+            best_len = len(best_item[0])
+
+            ls = scan_buf.rfind(b"\n", 0, hit)
+            ls = 0 if ls == -1 else ls + 1
+            le = scan_buf.find(b"\n", hit)
+            if le == -1:
+                le = n
+            le_no_cr = le - 1 if (le > ls and scan_buf[le - 1] == 13) else le
+
+            if ls > last_nl_pos:
+                line_no += _count_newlines(scan_buf, last_nl_pos, ls)
+                last_nl_pos = ls
+
+            matched_qs = tuple(
+                q for pat, q, h in active
+                if h + len(pat) <= (le if pat.endswith(b"\r") else le_no_cr)
+            )
+            if matched_qs:
+                matches.append(LineMatch(
+                    line_no=line_no,
+                    queries=matched_qs,
+                    snippet=extract_line_snippet(orig_buf, ls, le, hit - ls, best_len),
+                ))
+                if max_matches and len(matches) >= max_matches:
+                    break
+
+            pos = le + 1
+            if pos >= n:
+                break
+
+            next_active: list[tuple[bytes, str, int]] = []
+            for pat, q, h in active:
+                if h >= pos:
+                    next_active.append((pat, q, h))
+                else:
+                    nh = scan_buf.find(pat, pos)
+                    if nh != -1:
+                        next_active.append((pat, q, nh))
+            active = next_active
+
+        return matches
+
+    # Prefix-trie regex path
+    byte_regex = matcher.byte_regex
+    assert byte_regex is not None
+    already_lowered = matcher.use_lower_fastpath
+    while pos < n:
+        m = byte_regex.search(scan_buf, pos)
+        if m is None:
+            break
+        hit = m.start()
+        ls = scan_buf.rfind(b"\n", 0, hit)
+        ls = 0 if ls == -1 else ls + 1
+        le = scan_buf.find(b"\n", hit)
+        if le == -1:
+            le = n
+
+        if ls > last_nl_pos:
+            line_no += _count_newlines(scan_buf, last_nl_pos, ls)
+            last_nl_pos = ls
+
+        if len(matcher.queries) == 1:
+            matched_qs = matcher.queries
+        else:
+            slice_end = max(le, m.end()) if matcher.has_newline_in_pattern else le
+            line_slice = bytes(scan_buf[ls:slice_end])
+            if not matcher.has_newline_in_pattern:
+                line_slice = line_slice.rstrip(b"\r")
+            matched_qs = tuple(matcher.identify_line_queries(line_slice, already_lowered=already_lowered))
+
+        if matched_qs:
+            matches.append(LineMatch(
+                line_no=line_no,
+                queries=matched_qs,
+                snippet=extract_line_snippet(orig_buf, ls, le, hit - ls, m.end() - hit),
+            ))
+            if max_matches and len(matches) >= max_matches:
+                break
+
+        pos = le + 1
+
+    return matches
+
+
+def _scan_mmap_chunked_lower(
+    mm: mmap.mmap,
+    matcher: PatternMatcher,
+    base_line: int = 1,
+    max_matches: int = 0,
+) -> list[LineMatch]:
+    """
+    Scan a large mmap in newline-aligned ~4 MiB chunks with bytes.lower() + C find(),
+    achieving 5-15x speedup over re.IGNORECASE while keeping memory bounded to ~4 MiB.
+    """
+    matches: list[LineMatch] = []
+    n = len(mm)
+    pos = 0
+    cur_line = base_line
+
+    while pos < n:
+        target_end = min(n, pos + LOWER_CHUNK_SIZE)
+        if target_end < n:
+            nl = mm.find(b"\n", target_end)
+            chunk_end = (nl + 1) if nl != -1 else n
+        else:
+            chunk_end = n
+
+        raw_chunk = bytes(mm[pos:chunk_end])
+        low_chunk = raw_chunk.lower()
+        rem = (max_matches - len(matches)) if max_matches else 0
+        found = _scan_plain_bytes_buffer(
+            low_chunk, raw_chunk, matcher, base_line=cur_line, max_matches=rem
+        )
+        matches.extend(found)
+        if max_matches and len(matches) >= max_matches:
+            break
+        cur_line += raw_chunk.count(b"\n")
+        pos = chunk_end
+
+    return matches
+
+
+def _scan_str_regex_text(
+    text: str,
+    matcher: PatternMatcher,
+    base_line: int = 1,
+    max_matches: int = 0,
+) -> list[LineMatch]:
+    """Scan decoded Unicode text using compiled case-insensitive str_regex."""
+    assert matcher.str_regex is not None
+    matches: list[LineMatch] = []
+    pos = 0
+    line_no = base_line
+    last_nl_pos = 0
+    single_q = matcher.queries if len(matcher.queries) == 1 else None
+    for m in matcher.str_regex.finditer(text):
+        m_start = m.start()
+        if m_start < pos:
+            continue
+        ls = text.rfind("\n", 0, m_start) + 1
+        le = text.find("\n", m_start)
+        if le == -1:
+            le = len(text)
+        line_no += text.count("\n", last_nl_pos, ls)
+        last_nl_pos = ls
+        raw_line = text[ls:le].rstrip("\r")
+        matched_qs = single_q if single_q is not None else tuple(matcher.match_name(raw_line))
+        if matched_qs:
+            matches.append(LineMatch(
+                line_no=line_no,
+                queries=matched_qs,
+                snippet=format_line_snippet(raw_line, [(m_start - ls, m.end() - ls)]),
+            ))
+            if max_matches and len(matches) >= max_matches:
+                break
+        pos = le + 1
+    return matches
+
+
+def _scan_mmap_chunked_unicode(
+    mm: mmap.mmap,
+    matcher: PatternMatcher,
+    base_line: int = 1,
+    max_matches: int = 0,
+) -> list[LineMatch]:
+    """Scan large mmap with Unicode -i in newline-aligned ~4 MiB chunks."""
+    matches: list[LineMatch] = []
+    n = len(mm)
+    pos = 0
+    cur_line = base_line
+
+    while pos < n:
+        target_end = min(n, pos + LOWER_CHUNK_SIZE)
+        if target_end < n:
+            nl = mm.find(b"\n", target_end)
+            chunk_end = (nl + 1) if nl != -1 else n
+        else:
+            chunk_end = n
+
+        raw_chunk = bytes(mm[pos:chunk_end])
+        rem = (max_matches - len(matches)) if max_matches else 0
+        text = raw_chunk.decode("utf-8", errors="replace")
+        matches.extend(_scan_str_regex_text(text, matcher, base_line=cur_line, max_matches=rem))
+        if max_matches and len(matches) >= max_matches:
+            break
+        cur_line += raw_chunk.count(b"\n")
+        pos = chunk_end
+
+    return matches
+
+
+def scan_bytes_buffer(
+    buf: bytes | bytearray | mmap.mmap,
+    matcher: PatternMatcher,
+    base_line: int = 1,
+    max_matches: int = 0,
+) -> list[LineMatch]:
+    """
+    Scan a byte buffer / mmap object and extract all matching lines with exact
+    1-based line numbers using incremental C `count(b'\\n')` and zero full-file
+    line splitting.
+    """
+    n = len(buf)
+    if n == 0:
+        return []
+
+    # Unicode case-insensitive path (non-ASCII queries with -i)
+    if matcher.str_regex is not None:
+        if isinstance(buf, mmap.mmap) and n > LOWER_CHUNK_SIZE:
+            return _scan_mmap_chunked_unicode(buf, matcher, base_line=base_line, max_matches=max_matches)
+        text = bytes(buf).decode("utf-8", errors="replace")
+        return _scan_str_regex_text(text, matcher, base_line=base_line, max_matches=max_matches)
+
+    # ASCII case-insensitive fast path via C bytes.lower()
+    if matcher.use_lower_fastpath:
+        if isinstance(buf, mmap.mmap) and n > LOWER_CHUNK_SIZE:
+            return _scan_mmap_chunked_lower(buf, matcher, base_line=base_line, max_matches=max_matches)
+        orig = buf if isinstance(buf, (bytes, bytearray)) else bytes(buf)
+        return _scan_plain_bytes_buffer(
+            orig.lower(), orig, matcher, base_line=base_line, max_matches=max_matches
+        )
+
+    return _scan_plain_bytes_buffer(buf, buf, matcher, base_line=base_line, max_matches=max_matches)
+
+
+def _scan_streaming(
+    fd: int,
+    matcher: PatternMatcher,
+    max_matches: int = 0,
+    max_total_bytes: int = 0,
+) -> list[LineMatch]:
+    """
+    Stream a large (or 0-stat virtual) file in 8 MiB chunks, carrying over any
+    incomplete trailing line so patterns spanning chunk boundaries are NEVER missed.
+    """
+    matches: list[LineMatch] = []
+    carry = b""
+    base_line = 1
+    total_read = 0
+    overlap = max(matcher.max_pattern_len - 1, 0)
+
+    while True:
+        to_read = STREAM_CHUNK_SIZE
+        if max_total_bytes:
+            rem = max_total_bytes - total_read
+            if rem <= 0:
+                break
+            to_read = min(to_read, rem)
+
+        chunk = os.read(fd, to_read)
+        if not chunk:
+            break
+        total_read += len(chunk)
+
+        data = carry + chunk if carry else chunk
+        last_nl = data.rfind(b"\n")
+
+        if last_nl != -1:
+            complete_part = data[:last_nl + 1]
+            carry = data[last_nl + 1:]
+            remaining_limit = (max_matches - len(matches)) if max_matches else 0
+            found = scan_bytes_buffer(
+                complete_part, matcher, base_line=base_line, max_matches=remaining_limit
+            )
+            matches.extend(found)
+            if max_matches and len(matches) >= max_matches:
+                return matches
+            base_line += complete_part.count(b"\n")
+        else:
+            # Extremely long single line without newline
+            if len(data) >= MAX_LINE_CARRY:
+                remaining_limit = (max_matches - len(matches)) if max_matches else 0
+                found = scan_bytes_buffer(
+                    data, matcher, base_line=base_line, max_matches=remaining_limit
+                )
+                matches.extend(found)
+                if max_matches and len(matches) >= max_matches:
+                    return matches
+                carry = data[-overlap:] if overlap and len(data) >= overlap else (data if overlap else b"")
+            else:
+                carry = data
+
+    if carry and (not max_matches or len(matches) < max_matches):
+        remaining_limit = (max_matches - len(matches)) if max_matches else 0
+        matches.extend(
+            scan_bytes_buffer(carry, matcher, base_line=base_line, max_matches=remaining_limit)
+        )
+
+    return matches
+
+
+def _scan_utf16_stream(
+    fd: int,
+    encoding: str,
+    matcher: PatternMatcher,
+    max_matches: int = 0,
+) -> list[LineMatch]:
+    """Stream a UTF-16LE/BE file (skipping 2-byte BOM), decoding cleanly to UTF-8."""
+    matches: list[LineMatch] = []
+    decoder = codecs.getincrementaldecoder(encoding)(errors="replace")
+    bom_buf = b""
+    bom_skipped = False
+    utf8_carry = b""
+    base_line = 1
+    overlap = max(matcher.max_pattern_len - 1, 0)
+
+    while True:
+        chunk = os.read(fd, STREAM_CHUNK_SIZE)
+        if not chunk:
+            break
+        if not bom_skipped:
+            bom_buf += chunk
+            if len(bom_buf) < 2:
+                continue
+            chunk = bom_buf[2:]
+            bom_buf = b""
+            bom_skipped = True
+        if not chunk:
+            continue
+
+        decoded_str = decoder.decode(chunk, final=False)
+        if not decoded_str:
+            continue
+        utf8_data = utf8_carry + decoded_str.encode("utf-8")
+        last_nl = utf8_data.rfind(b"\n")
+        if last_nl != -1:
+            complete_part = utf8_data[:last_nl + 1]
+            utf8_carry = utf8_data[last_nl + 1:]
+            rem = (max_matches - len(matches)) if max_matches else 0
+            matches.extend(scan_bytes_buffer(complete_part, matcher, base_line=base_line, max_matches=rem))
+            if max_matches and len(matches) >= max_matches:
+                return matches
+            base_line += complete_part.count(b"\n")
+        else:
+            if len(utf8_data) >= MAX_LINE_CARRY:
+                rem = (max_matches - len(matches)) if max_matches else 0
+                matches.extend(scan_bytes_buffer(utf8_data, matcher, base_line=base_line, max_matches=rem))
+                if max_matches and len(matches) >= max_matches:
+                    return matches
+                utf8_carry = utf8_data[-overlap:] if overlap and len(utf8_data) >= overlap else (utf8_data if overlap else b"")
+            else:
+                utf8_carry = utf8_data
+
+    tail_str = decoder.decode(b"", final=True)
+    if tail_str:
+        utf8_carry += tail_str.encode("utf-8")
+    if utf8_carry and (not max_matches or len(matches) < max_matches):
+        rem = (max_matches - len(matches)) if max_matches else 0
+        matches.extend(scan_bytes_buffer(utf8_carry, matcher, base_line=base_line, max_matches=rem))
+    return matches
+
+
+def _scan_binary_stream(fd: int, matcher: PatternMatcher) -> BinaryMatch | None:
+    """Find first occurrence offset in a binary file without decoding lines."""
+    carry = b""
+    base_offset = 0
+    overlap = max(matcher.max_pattern_len - 1, 0)
+
+    while True:
+        chunk = os.read(fd, STREAM_CHUNK_SIZE)
+        if not chunk:
+            break
+        data = carry + chunk if carry else chunk
+        hit = matcher.find_first_offset_raw(data, 0)
+        if hit != -1:
+            # Find which queries matched in local window around hit
+            win_start = max(0, hit - matcher.max_pattern_len)
+            win_end = min(len(data), hit + matcher.max_pattern_len * 2)
+            qs = tuple(matcher.identify_line_queries(data[win_start:win_end]))
+            if not qs:
+                qs = matcher.queries
+            return BinaryMatch(offset=base_offset - len(carry) + hit, queries=qs)
+
+        base_offset += len(chunk)
+        carry = data[-overlap:] if overlap and len(data) >= overlap else b""
+
+    return None
+
+
+def is_dangerous_virtual_path(path: str) -> bool:
+    if path in DANGEROUS_VIRTUAL_PATHS:
+        return True
+    if path.startswith("/proc/") and path.endswith(DANGEROUS_PROC_SUFFIXES):
+        return True
+    return False
+
+
+def _scan_binary_buffer(
+    buf: bytes | bytearray | mmap.mmap,
+    matcher: PatternMatcher,
+    path: str,
+    max_matches: int,
+) -> FileScanResult:
+    """Scan a known-binary small or mmapped buffer."""
+    if matcher.str_regex is not None:
+        line_matches = scan_bytes_buffer(buf, matcher, max_matches=max_matches)
+        return FileScanResult(path=path, line_matches=line_matches)
+    if matcher.use_lower_fastpath and isinstance(buf, mmap.mmap) and len(buf) > LOWER_CHUNK_SIZE:
+        pos = 0
+        n = len(buf)
+        overlap = max(matcher.max_pattern_len - 1, 0)
+        while pos < n:
+            end = min(n, pos + LOWER_CHUNK_SIZE)
+            chunk = bytes(buf[pos:end])
+            hit = matcher.find_first_offset(chunk.lower(), 0)
+            if hit != -1:
+                win_s = max(0, hit - matcher.max_pattern_len)
+                win_e = min(len(chunk), hit + matcher.max_pattern_len * 2)
+                qs = tuple(matcher.identify_line_queries(chunk[win_s:win_e])) or matcher.queries
+                return FileScanResult(
+                    path=path,
+                    line_matches=[],
+                    binary_match=BinaryMatch(offset=pos + hit, queries=qs),
+                )
+            if end >= n:
+                break
+            pos = end - overlap
+        return FileScanResult(path=path, line_matches=[])
+
+    hit = matcher.find_first_offset_raw(buf, 0)
+    if hit == -1:
+        return FileScanResult(path=path, line_matches=[])
+    win_s = max(0, hit - matcher.max_pattern_len)
+    win_e = min(len(buf), hit + matcher.max_pattern_len * 2)
+    qs = tuple(matcher.identify_line_queries(bytes(buf[win_s:win_e]))) or matcher.queries
+    return FileScanResult(
+        path=path,
+        line_matches=[],
+        binary_match=BinaryMatch(offset=hit, queries=qs),
+    )
+
+
+def scan_single_file(
+    path: str,
+    matcher: PatternMatcher,
+    opts: SearchOptions,
+    explicit_file: bool = False,
+) -> FileScanResult:
+    """Safely open and search a single file."""
+    if is_dangerous_virtual_path(path):
+        return FileScanResult(path=path, line_matches=[])
+
+    open_flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW") and not opts.follow_symlinks and not explicit_file:
+        open_flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        open_flags |= os.O_NONBLOCK
+
+    fd = -1
+    try:
+        fd = os.open(path, open_flags)
+        st = os.fstat(fd)
+
+        # NEVER read sockets, FIFOs, block devices, char devices, or directories
+        if not stat.S_ISREG(st.st_mode):
+            return FileScanResult(path=path, line_matches=[])
+
+        size = st.st_size
+        if opts.max_file_size and size > opts.max_file_size:
+            return FileScanResult(path=path, line_matches=[])
+
+        # 0-byte regular file on real disk: empty -> nothing to search.
+        # On /proc or /sys, st_size is often 0 even with content.
+        if size == 0:
+            if path.startswith(("/proc/", "/sys/")):
+                line_matches = _scan_streaming(
+                    fd, matcher, max_matches=opts.max_matches_per_file, max_total_bytes=16 * 1024 * 1024
+                )
+                return FileScanResult(path=path, line_matches=line_matches)
+            return FileScanResult(path=path, line_matches=[])
+
+        # Small file: single read syscall
+        if size <= SMALL_FILE_THRESHOLD:
+            chunks: list[bytes] = []
+            while True:
+                part = os.read(fd, SMALL_FILE_THRESHOLD)
+                if not part:
+                    break
+                chunks.append(part)
+            data = chunks[0] if len(chunks) == 1 else b"".join(chunks)
+            if not data:
+                return FileScanResult(path=path, line_matches=[])
+
+            utf16_enc = detect_utf16_bom(data[:4])
+            if utf16_enc is not None:
+                utf8_bytes = data[2:].decode(utf16_enc, errors="replace").encode("utf-8")
+                line_matches = scan_bytes_buffer(utf8_bytes, matcher, max_matches=opts.max_matches_per_file)
+                return FileScanResult(path=path, line_matches=line_matches)
+
+            if is_probably_binary(data[:BINARY_PROBE_BYTES]):
+                if not (opts.include_binary or explicit_file):
+                    return FileScanResult(path=path, line_matches=[])
+                return _scan_binary_buffer(data, matcher, path, opts.max_matches_per_file)
+
+            line_matches = scan_bytes_buffer(data, matcher, max_matches=opts.max_matches_per_file)
+            return FileScanResult(path=path, line_matches=line_matches)
+
+        # Medium-to-large file: zero-copy mmap
+        if size <= MMAP_FILE_THRESHOLD:
+            utf16_enc_mmap: str | None = None
+            try:
+                mm = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+                try:
+                    if hasattr(mmap, "MADV_SEQUENTIAL"):
+                        try:
+                            mm.madvise(mmap.MADV_SEQUENTIAL)
+                        except OSError:
+                            pass
+
+                    probe = bytes(mm[:BINARY_PROBE_BYTES])
+                    utf16_enc_mmap = detect_utf16_bom(probe[:4])
+                    if utf16_enc_mmap is None:
+                        if is_probably_binary(probe):
+                            if not (opts.include_binary or explicit_file):
+                                return FileScanResult(path=path, line_matches=[])
+                            return _scan_binary_buffer(mm, matcher, path, opts.max_matches_per_file)
+
+                        line_matches = scan_bytes_buffer(mm, matcher, max_matches=opts.max_matches_per_file)
+                        return FileScanResult(path=path, line_matches=line_matches)
+                finally:
+                    mm.close()
+                if utf16_enc_mmap is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    line_matches = _scan_utf16_stream(
+                        fd, utf16_enc_mmap, matcher, max_matches=opts.max_matches_per_file
+                    )
+                    return FileScanResult(path=path, line_matches=line_matches)
+            except (OSError, ValueError, BufferError):
+                # Fallback to streaming read if mmap fails (e.g. concurrent truncate)
+                os.lseek(fd, 0, os.SEEK_SET)
+
+        # Huge file (> 128 MiB) or mmap fallback: streaming chunks
+        probe = os.read(fd, BINARY_PROBE_BYTES)
+        if not probe:
+            return FileScanResult(path=path, line_matches=[])
+        os.lseek(fd, 0, os.SEEK_SET)
+
+        utf16_enc = detect_utf16_bom(probe[:4])
+        if utf16_enc is not None:
+            line_matches = _scan_utf16_stream(
+                fd, utf16_enc, matcher, max_matches=opts.max_matches_per_file
+            )
+            return FileScanResult(path=path, line_matches=line_matches)
+
+        if is_probably_binary(probe):
+            if not (opts.include_binary or explicit_file):
+                return FileScanResult(path=path, line_matches=[])
+            if matcher.str_regex is None:
+                bin_hit = _scan_binary_stream(fd, matcher)
+                return FileScanResult(path=path, line_matches=[], binary_match=bin_hit)
+
+        line_matches = _scan_streaming(fd, matcher, max_matches=opts.max_matches_per_file)
+        return FileScanResult(path=path, line_matches=line_matches)
+
+    except PermissionError:
+        return FileScanResult(path=path, line_matches=[], permission_denied=True)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EPERM):
+            return FileScanResult(path=path, line_matches=[], permission_denied=True)
+        if exc.errno in (errno.ENOENT, errno.ELOOP, errno.ENXIO, errno.ENODEV):
+            return FileScanResult(path=path, line_matches=[])
+        return FileScanResult(path=path, line_matches=[], error=exc.strerror or str(exc))
+    finally:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Multiprocessing Worker Setup
+# ---------------------------------------------------------------------------
+
+_WORKER_MATCHER: PatternMatcher | None = None
+_WORKER_OPTS: SearchOptions | None = None
+
+
+def _init_worker(matcher: PatternMatcher, opts: SearchOptions) -> None:
+    global _WORKER_MATCHER, _WORKER_OPTS
+    _WORKER_MATCHER = matcher
+    _WORKER_OPTS = opts
+
+
+def _worker_scan_batch(batch: list[tuple[str, bool]]) -> list[FileScanResult]:
+    assert _WORKER_MATCHER is not None and _WORKER_OPTS is not None
+    matcher = _WORKER_MATCHER
+    opts = _WORKER_OPTS
+    out: list[FileScanResult] = []
+    for path, explicit_file in batch:
+        res = scan_single_file(path, matcher, opts, explicit_file=explicit_file)
+        if res.line_matches or res.binary_match or res.permission_denied or res.error:
+            out.append(res)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# System Drive / Mount Discovery & Iterative Cycle-Free Directory Traversal
+# ---------------------------------------------------------------------------
+
+def is_privileged() -> bool:
+    """Return True if running as root (POSIX) or Administrator (Windows)."""
+    if os.name == "nt":
+        try:
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:
+            return False
+    geteuid = getattr(os, "geteuid", None)
+    return bool(geteuid is not None and geteuid() == 0)
+
+
+def configure_console() -> None:
+    """Enable UTF-8 output and VT100 ANSI escape processing on Windows 10/11."""
+    if os.name == "nt":
+        for stream in (sys.stdout, sys.stderr):
+            reconf = getattr(stream, "reconfigure", None)
+            if reconf is not None:
+                try:
+                    reconf(encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
+        try:
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+            mode = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+        except Exception:
+            pass
+
+
+def get_system_roots() -> list[str]:
+    """Return root paths covering the entire OS and all mounted drives."""
+    if os.name == "nt":
+        roots: list[str] = []
+        try:
+            kernel32 = ctypes.windll.kernel32
+            # Suppress 'There is no disk in the drive' dialogs on empty removable drives
+            kernel32.SetErrorMode(0x0001)  # SEM_FAILCRITICALERRORS
+            mask = kernel32.GetLogicalDrives()
+            for idx in range(26):
+                if mask & (1 << idx):
+                    drive = f"{chr(ord('A') + idx)}:\\"
+                    if os.path.exists(drive):
+                        roots.append(drive)
+        except Exception:
+            for code in range(ord("A"), ord("Z") + 1):
+                drive = f"{chr(code)}:\\"
+                if os.path.exists(drive):
+                    roots.append(drive)
+        return roots or ["C:\\"]
+
+    # On POSIX (Linux / macOS / Android / iOS), '/' covers the root filesystem and
+    # every mounted SSD/HDD/partition (/mnt, /media, /run/media, /Volumes, /storage).
+    # If '/' itself is unreadable (e.g. chmod 0711 on non-rooted Android/containers),
+    # also seed accessible storage & home roots so user/storage files are still searched.
+    roots = ["/"]
+    if not os.access("/", os.R_OK):
+        candidates = [
+            "/storage/emulated/0",
+            "/storage",
+            "/sdcard",
+            "/mnt",
+            "/media",
+            "/Volumes",
+            os.path.expanduser("~"),
+        ]
+        for cand in candidates:
+            if cand and cand != "/" and os.path.isdir(cand) and os.access(cand, os.R_OK):
+                roots.append(cand)
+    return roots
+
+
+def _unescape_proc_mount(path: str) -> str:
+    return (
+        path.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def get_virtual_mount_points() -> set[str]:
+    """Read /proc/mounts (Linux/Android) to identify pseudo-filesystem mount points."""
+    if os.name == "nt":
+        return set()
+    vpoints = set(VIRTUAL_ROOT_DIRS)
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3:
+                    mnt = os.path.normpath(_unescape_proc_mount(parts[1]))
+                    fstype = parts[2]
+                    if fstype in VIRTUAL_FS_TYPES:
+                        vpoints.add(mnt)
+    except OSError:
+        pass
+    return vpoints
+
+
+def _make_inode_key(
+    st: os.stat_result,
+    path: str,
+    follow_symlinks: bool,
+) -> tuple[int, int] | tuple[str, str]:
+    """
+    Build a unique identity key for cycle/duplicate detection.
+    Falls back to normalized path on filesystems where st_ino == 0
+    (e.g. Windows FAT32/exFAT, Android FUSE /sdcard, some network mounts).
+    """
+    if st.st_ino:
+        return (st.st_dev, st.st_ino)
+    norm = os.path.realpath(path) if follow_symlinks else os.path.abspath(path)
+    return ("path", os.path.normcase(norm))
+
+
+def _is_windows_junction(entry: os.DirEntry[str]) -> bool:
+    """Detect Windows directory junctions when not following symlinks."""
+    if os.name != "nt":
+        return False
+    is_junc = getattr(entry, "is_junction", None)
+    if is_junc is not None:
+        try:
+            return bool(is_junc())
+        except OSError:
+            return False
+    return False
+
+
+class SearchStats:
+    __slots__ = (
+        "dirs_scanned",
+        "files_scanned",
+        "dir_matches",
+        "file_name_matches",
+        "files_with_content_matches",
+        "line_matches",
+        "binary_matches",
+        "skipped_permission",
+        "restricted_samples",
+        "errors",
+    )
+
+    def __init__(self) -> None:
+        self.dirs_scanned = 0
+        self.files_scanned = 0
+        self.dir_matches = 0
+        self.file_name_matches = 0
+        self.files_with_content_matches = 0
+        self.line_matches = 0
+        self.binary_matches = 0
+        self.skipped_permission = 0
+        self.restricted_samples: list[str] = []
+        self.errors = 0
+
+    def record_restricted(self, path: str) -> None:
+        self.skipped_permission += 1
+        if len(self.restricted_samples) < 5:
+            self.restricted_samples.append(path)
+
+    @property
+    def total_matches(self) -> int:
+        return (
+            self.dir_matches
+            + self.file_name_matches
+            + self.line_matches
+            + self.binary_matches
+        )
+
+
+def _format_queries(qs: Sequence[str]) -> str:
+    return ", ".join(f'"{q}"' for q in qs)
+
+
+def emit_scan_result(
+    res: FileScanResult,
+    stats: SearchStats,
+    pal: Palette,
+    out_write,
+) -> None:
+    if res.permission_denied:
+        stats.record_restricted(res.path)
+        return
+    if res.error:
+        stats.errors += 1
+        return
+
+    had_content_match = False
+
+    if res.binary_match is not None:
+        bm = res.binary_match
+        stats.binary_matches += 1
+        had_content_match = True
+        out_write(
+            f"{pal.MAGENTA}[BIN]{pal.RESET}  {pal.CYAN}{res.path}{pal.RESET} "
+            f"{pal.DIM}(offset: {bm.offset}, matched: {_format_queries(bm.queries)}){pal.RESET}\n"
+        )
+
+    for lm in res.line_matches:
+        stats.line_matches += 1
+        had_content_match = True
+        out_write(
+            f"{pal.GREEN}[LINE]{pal.RESET} {pal.CYAN}{res.path}{pal.RESET}"
+            f"{pal.YELLOW}:{lm.line_no}{pal.RESET} "
+            f"{pal.DIM}({_format_queries(lm.queries)}){pal.RESET} | {lm.snippet}\n"
+        )
+
+    if had_content_match:
+        stats.files_with_content_matches += 1
+
+
+def _scan_batch_inline(
+    batch: list[tuple[str, bool]],
+    matcher: PatternMatcher,
+    opts: SearchOptions,
+) -> list[FileScanResult]:
+    out: list[FileScanResult] = []
+    for path, explicit_file in batch:
+        res = scan_single_file(path, matcher, opts, explicit_file=explicit_file)
+        if res.line_matches or res.binary_match or res.permission_denied or res.error:
+            out.append(res)
+    return out
+
+
+def run_search(
+    queries: Sequence[str],
+    targets: Sequence[str],
+    opts: SearchOptions,
+    system_mode: bool = False,
+    quiet: bool = False,
+    use_color: bool = True,
+    out_write=None,
+    err_write=None,
+    should_stop=None,
+) -> int:
+    t_start = time.perf_counter()
+    # Integration hooks: default to search.py's own stdout/stderr when the
+    # caller does not supply writers, so the engine behaves exactly as the
+    # standalone script does.
+    out_write = sys.stdout.write if out_write is None else out_write
+    err_write = sys.stderr.write if err_write is None else err_write
+    pal = Palette(use_color)
+    matcher = PatternMatcher(queries, ignore_case=opts.ignore_case, exact_space=opts.exact_space)
+    if not matcher.queries:
+        err_write("Error: No non-empty search patterns provided.\n")
+        return 2
+
+    stats = SearchStats()
+    io_lock = threading.Lock()
+
+    # Deduplication by (st_dev, st_ino) (with normalized-path fallback when st_ino == 0) prevents:
+    #   1) Infinite loops on symlink/junction/bind-mount cycles
+    #   2) Duplicate work on overlapping targets or hardlinks
+    seen_dirs: set[tuple[int, int] | tuple[str, str]] = set()
+    seen_files: set[tuple[int, int] | tuple[str, str]] = set()
+
+    skip_mounts = get_virtual_mount_points() if (system_mode and not opts.include_virtual) else set()
+
+    dir_queue: deque[tuple[str, int]] = deque()  # (dir_path, st_dev)
+    pending_files: deque[tuple[str, bool, int]] = deque()  # (path, explicit_file, approx_size)
+
+    # Resolve initial targets
+    expanded_targets: list[str] = []
+    for tgt in targets:
+        low = tgt.strip().lower()
+        if low in ("system", "all"):
+            system_mode = True
+            skip_mounts = get_virtual_mount_points() if not opts.include_virtual else set()
+            expanded_targets.extend(get_system_roots())
+        else:
+            expanded_targets.append(tgt)
+
+    if not expanded_targets:
+        expanded_targets = ["."]
+
+    fast_posix_inode = os.name == "posix" and not opts.follow_symlinks
+
+    for raw_target in expanded_targets:
+        abs_target = os.path.abspath(os.path.expanduser(raw_target))
+        if os.name == "posix" and abs_target.startswith("//"):
+            abs_target = "/" + abs_target.lstrip("/")
+        try:
+            st = os.stat(abs_target) if opts.follow_symlinks else os.lstat(abs_target)
+        except PermissionError:
+            stats.record_restricted(abs_target)
+            continue
+        except OSError as exc:
+            err_write(f"Warning: cannot access target '{raw_target}': {exc.strerror or exc}\n")
+            stats.errors += 1
+            continue
+
+        base_name = os.path.basename(abs_target.rstrip(os.sep)) or abs_target
+        matched_qs = matcher.match_name(base_name)
+
+        if stat.S_ISDIR(st.st_mode):
+            key = _make_inode_key(st, abs_target, opts.follow_symlinks)
+            if key not in seen_dirs:
+                seen_dirs.add(key)
+                if matched_qs:
+                    stats.dir_matches += 1
+                    out_write(
+                        f"{pal.YELLOW}[DIR]{pal.RESET}  {pal.BOLD}{abs_target}{pal.RESET} "
+                        f"{pal.DIM}(matched: {_format_queries(matched_qs)}){pal.RESET}\n"
+                    )
+                dir_queue.append((abs_target, st.st_dev))
+        elif stat.S_ISREG(st.st_mode):
+            key = _make_inode_key(st, abs_target, opts.follow_symlinks)
+            if key not in seen_files:
+                seen_files.add(key)
+                if matched_qs:
+                    stats.file_name_matches += 1
+                    out_write(
+                        f"{pal.CYAN}[FILE]{pal.RESET} {pal.BOLD}{abs_target}{pal.RESET} "
+                        f"{pal.DIM}(matched: {_format_queries(matched_qs)}){pal.RESET}\n"
+                    )
+                pending_files.append((abs_target, True, st.st_size))
+        elif stat.S_ISLNK(st.st_mode):
+            if matched_qs:
+                stats.file_name_matches += 1
+                out_write(
+                    f"{pal.CYAN}[LINK]{pal.RESET} {pal.BOLD}{abs_target}{pal.RESET} "
+                    f"{pal.DIM}(matched: {_format_queries(matched_qs)}){pal.RESET}\n"
+                )
+        else:
+            if matched_qs:
+                stats.file_name_matches += 1
+                out_write(
+                    f"{pal.CYAN}[NODE]{pal.RESET} {pal.BOLD}{abs_target}{pal.RESET} "
+                    f"{pal.DIM}(matched: {_format_queries(matched_qs)}){pal.RESET}\n"
+                )
+
+    # Iterative directory discovery using os.scandir() (no recursion limit!)
+    def iter_discovered_files() -> Iterator[tuple[str, bool, int]]:
+        while pending_files:
+            if should_stop is not None and should_stop():
+                return
+            yield pending_files.popleft()
+
+        while dir_queue:
+            if should_stop is not None and should_stop():
+                return
+            cur_dir, cur_dev = dir_queue.popleft()
+            if cur_dir in skip_mounts:
+                continue
+            with io_lock:
+                stats.dirs_scanned += 1
+            try:
+                with os.scandir(cur_dir) as it:
+                    for entry in it:
+                        name = entry.name
+                        if not opts.include_hidden and name.startswith("."):
+                            continue
+
+                        full_path = entry.path
+                        try:
+                            if not opts.follow_symlinks and _is_windows_junction(entry):
+                                is_dir = False
+                                is_file = False
+                            else:
+                                is_dir = entry.is_dir(follow_symlinks=opts.follow_symlinks)
+                                is_file = False if is_dir else entry.is_file(follow_symlinks=opts.follow_symlinks)
+                        except PermissionError:
+                            with io_lock:
+                                stats.record_restricted(full_path)
+                            continue
+                        except OSError as exc:
+                            if exc.errno in (errno.EACCES, errno.EPERM):
+                                with io_lock:
+                                    stats.record_restricted(full_path)
+                            continue
+
+                        matched_qs = matcher.match_name(name)
+
+                        if is_dir:
+                            if full_path in skip_mounts:
+                                continue
+                            try:
+                                dst = entry.stat(follow_symlinks=opts.follow_symlinks)
+                            except PermissionError:
+                                with io_lock:
+                                    stats.record_restricted(full_path)
+                                continue
+                            except OSError:
+                                continue
+
+                            dkey = _make_inode_key(dst, full_path, opts.follow_symlinks)
+                            if dkey in seen_dirs:
+                                continue
+                            seen_dirs.add(dkey)
+
+                            if matched_qs:
+                                with io_lock:
+                                    stats.dir_matches += 1
+                                    out_write(
+                                        f"{pal.YELLOW}[DIR]{pal.RESET}  {pal.BOLD}{full_path}{pal.RESET} "
+                                        f"{pal.DIM}(matched: {_format_queries(matched_qs)}){pal.RESET}\n"
+                                    )
+                            dir_queue.append((full_path, dst.st_dev))
+
+                        elif is_file:
+                            if matched_qs:
+                                with io_lock:
+                                    stats.file_name_matches += 1
+                                    out_write(
+                                        f"{pal.CYAN}[FILE]{pal.RESET} {pal.BOLD}{full_path}{pal.RESET} "
+                                        f"{pal.DIM}(matched: {_format_queries(matched_qs)}){pal.RESET}\n"
+                                    )
+                            if fast_posix_inode:
+                                try:
+                                    ino = entry.inode()
+                                except OSError:
+                                    ino = 0
+                                if ino:
+                                    fkey: tuple[int, int] | tuple[str, str] = (cur_dev, ino)
+                                else:
+                                    fkey = ("path", full_path)
+                                if fkey in seen_files:
+                                    continue
+                                seen_files.add(fkey)
+                                yield (full_path, False, 4096)
+                            else:
+                                try:
+                                    fst = entry.stat(follow_symlinks=opts.follow_symlinks)
+                                    fkey = _make_inode_key(fst, full_path, opts.follow_symlinks)
+                                    if fkey in seen_files:
+                                        continue
+                                    seen_files.add(fkey)
+                                    yield (full_path, False, fst.st_size)
+                                except PermissionError:
+                                    with io_lock:
+                                        stats.record_restricted(full_path)
+                                except OSError:
+                                    continue
+                        else:
+                            # Symlink / Windows junction (when not following), FIFO, socket, or device:
+                            # check name only, never open content!
+                            if matched_qs:
+                                with io_lock:
+                                    stats.file_name_matches += 1
+                                    out_write(
+                                        f"{pal.CYAN}[ENTRY]{pal.RESET} {pal.BOLD}{full_path}{pal.RESET} "
+                                        f"{pal.DIM}(matched: {_format_queries(matched_qs)}){pal.RESET}\n"
+                                    )
+
+            except PermissionError:
+                with io_lock:
+                    stats.record_restricted(cur_dir)
+            except OSError:
+                with io_lock:
+                    stats.errors += 1
+
+    # Adaptive execution:
+    # Buffer initial files first. Small searches finish in-process with zero pool overhead.
+    use_fork = sys.platform.startswith("linux") and "fork" in mp.get_all_start_methods()
+    min_files = MIN_MULTIPROC_FILES if use_fork else MIN_SPAWN_FILES
+    min_bytes = MIN_MULTIPROC_BYTES if use_fork else MIN_SPAWN_BYTES
+
+    file_iter = iter_discovered_files()
+    initial_batch: list[tuple[str, bool, int]] = []
+    initial_bytes = 0
+    exhausted = False
+
+    for item in file_iter:
+        initial_batch.append(item)
+        initial_bytes += item[2]
+        if len(initial_batch) >= min_files or initial_bytes >= min_bytes:
+            break
+    else:
+        exhausted = True
+
+    cpu_count = os.cpu_count() or 4
+    workers = opts.threads_or_procs if opts.threads_or_procs > 0 else min(cpu_count, 16)
+
+    if exhausted or workers <= 1:
+        for path, explicit_file, _ in initial_batch:
+            if should_stop is not None and should_stop():
+                return 130
+            stats.files_scanned += 1
+            res = scan_single_file(path, matcher, opts, explicit_file=explicit_file)
+            emit_scan_result(res, stats, pal, out_write)
+    else:
+        # Build batches lazily so directory traversal overlaps with parallel workers
+        def batch_generator() -> Iterator[list[tuple[str, bool]]]:
+            cur_batch: list[tuple[str, bool]] = []
+            cur_bytes = 0
+
+            for path, explicit_file, sz in initial_batch:
+                if should_stop is not None and should_stop():
+                    return
+                with io_lock:
+                    stats.files_scanned += 1
+                cur_batch.append((path, explicit_file))
+                cur_bytes += sz
+                if len(cur_batch) >= WORKER_BATCH_FILES or cur_bytes >= WORKER_BATCH_BYTES:
+                    yield cur_batch
+                    cur_batch = []
+                    cur_bytes = 0
+
+            for path, explicit_file, sz in file_iter:
+                if should_stop is not None and should_stop():
+                    return
+                with io_lock:
+                    stats.files_scanned += 1
+                cur_batch.append((path, explicit_file))
+                cur_bytes += sz
+                if len(cur_batch) >= WORKER_BATCH_FILES or cur_bytes >= WORKER_BATCH_BYTES:
+                    yield cur_batch
+                    cur_batch = []
+                    cur_bytes = 0
+
+            if cur_batch:
+                yield cur_batch
+
+        start_method = "fork" if use_fork else "spawn"
+        pool = None
+        try:
+            ctx = mp.get_context(start_method)
+            pool = ctx.Pool(processes=workers, initializer=_init_worker, initargs=(matcher, opts))
+        except (OSError, PermissionError, ImportError, RuntimeError):
+            pool = None
+
+        if pool is not None:
+            with pool:
+                for batch_results in pool.imap_unordered(_worker_scan_batch, batch_generator(), chunksize=1):
+                    for res in batch_results:
+                        with io_lock:
+                            emit_scan_result(res, stats, pal, out_write)
+        else:
+            # Fallback for Android/iOS/sandboxed environments where POSIX SemLock (/dev/shm) is restricted
+            with ThreadPoolExecutor(max_workers=workers) as tpool:
+                for batch_results in tpool.map(lambda b: _scan_batch_inline(b, matcher, opts), batch_generator()):
+                    for res in batch_results:
+                        with io_lock:
+                            emit_scan_result(res, stats, pal, out_write)
+
+    if should_stop is not None and should_stop():
+        return 130
+
+    elapsed = time.perf_counter() - t_start
+
+    if not quiet:
+        out_write(
+            f"\n{pal.DIM}--- Done in {elapsed:.3f}s | "
+            f"Scanned: {stats.dirs_scanned:,} dirs, {stats.files_scanned:,} files | "
+            f"Matched: {stats.dir_matches:,} folder names, {stats.file_name_matches:,} file names, "
+            f"{stats.line_matches:,} lines across {stats.files_with_content_matches:,} file(s)"
+            + (f", {stats.binary_matches:,} binary" if stats.binary_matches else "")
+            + f" | Skipped restricted: {stats.skipped_permission:,} ---{pal.RESET}\n"
+        )
+        if stats.skipped_permission > 0 and not is_privileged():
+            if os.name == "nt":
+                out_write(
+                    f"{pal.YELLOW}Notice: As this is not an Administrative PowerShell or CMD in Windows, "
+                    f"I am not able to search in {stats.skipped_permission:,} restricted folder(s)/file(s).{pal.RESET}\n"
+                )
+            else:
+                out_write(
+                    f"{pal.YELLOW}Notice: As you are not root (and did not use 'sudo' or 'python search.py root'), "
+                    f"I am not able to search in {stats.skipped_permission:,} restricted folder(s)/file(s).{pal.RESET}\n"
+                )
+            if stats.restricted_samples:
+                more = f" (+{stats.skipped_permission - len(stats.restricted_samples):,} more)" if stats.skipped_permission > len(stats.restricted_samples) else ""
+                out_write(
+                    f"{pal.DIM}  Restricted path(s){more}: "
+                    + ", ".join(stats.restricted_samples)
+                    + f"{pal.RESET}\n"
+                )
+    sys.stdout.flush()
+    return 0 if stats.total_matches > 0 else 1
+
+
+# ---------------------------------------------------------------------------
+# CLI Parsing (supports `>target`, `> target`, `> restricted folder`, flags)
+# ---------------------------------------------------------------------------
+
+def _resolve_target_tokens(tokens: list[str]) -> list[str]:
+    """
+    Resolve tokens collected after a standalone `>`:
+      - e.g. ['system'] -> ['system']
+      - e.g. ['  system  '] -> ['system']
+      - e.g. ['restricted', 'folder'] -> ['restricted folder'] if it exists or looks like one name
+    """
+    if not tokens:
+        return []
+    if len(tokens) == 1:
+        t = tokens[0]
+        if os.path.lexists(t):
+            return [t]
+        stripped = t.strip()
+        return [stripped] if stripped else []
+    joined = " ".join(tokens).strip()
+    if joined.lower() in ("system", "all") or os.path.lexists(joined):
+        return [joined]
+    cleaned_tokens = [tok if os.path.lexists(tok) else tok.strip() for tok in tokens]
+    cleaned_tokens = [tok for tok in cleaned_tokens if tok]
+    if any(os.path.lexists(tok) for tok in cleaned_tokens):
+        return cleaned_tokens
+    return [joined] if joined else []
+
+
+def parse_cli_args(
+    argv: Sequence[str],
+    allow_root_keyword: bool = True,
+) -> tuple[argparse.Namespace, list[str], list[str], bool, list[str]]:
+    parser = argparse.ArgumentParser(
+        prog="search.py",
+        add_help=True,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Super-fast system-wide multi-pattern search (files, folders, and contents).\n\n"
+            "IMPORTANT FOR BASH/ZSH USERS:\n"
+            "  In bash/zsh, an unquoted '>' redirects stdout and overwrites that file!\n"
+            "  Always quote '>' targets or use -t/--in or interactive mode:\n"
+            '    python search.py "1223" ">read.txt"\n'
+            '    python search.py "2423" "hello world" ">Folder" ">mama.txt"\n'
+            '    python search.py "anything" "> system"\n'
+            '    python search.py "1223" -t read.txt\n'
+            "    python search.py   (interactive mode: unquoted >read.txt works directly!)"
+        ),
+    )
+    parser.add_argument("-i", "--ignore-case", action="store_true", help="Case-insensitive search")
+    parser.add_argument("-W", "--exact-space", action="store_true", help="Preserve leading/trailing whitespace in queries")
+    parser.add_argument("-L", "--follow-symlinks", action="store_true", help="Follow directory/file symlinks (cycle-safe)")
+    parser.add_argument("-a", "--binary", action="store_true", help="Search inside binary files too")
+    parser.add_argument("--no-hidden", action="store_true", help="Skip hidden dotfiles/directories")
+    parser.add_argument("--virtual", action="store_true", help="Include /proc, /sys, /dev during > system")
+    parser.add_argument("-t", "--in", dest="in_targets", action="append", default=[], help="Shell-safe target path (or system/all)")
+    parser.add_argument("-j", "--jobs", type=int, default=0, help="Worker process count (0 = auto)")
+    parser.add_argument("-m", "--max-matches", type=int, default=0, help="Max line matches per file (0 = unlimited)")
+    parser.add_argument("--max-size", type=int, default=0, help="Skip files larger than N bytes (0 = unlimited)")
+    parser.add_argument("-q", "--quiet", action="store_true", help="Suppress summary footer")
+    parser.add_argument("--no-color", action="store_true", help="Disable ANSI colors")
+    parser.add_argument("-I", "--interactive", action="store_true", help="Launch interactive search prompt")
+
+    # Separate known flags from positional queries and `>` target specs cleanly
+    known_no_val = {
+        "-h", "--help", "-i", "--ignore-case", "-W", "--exact-space",
+        "-L", "--follow-symlinks", "-a", "--binary", "--no-hidden",
+        "--virtual", "-q", "--quiet", "--no-color", "-I", "--interactive",
+    }
+    known_with_val = {"-t", "--in", "-j", "--jobs", "-m", "--max-matches", "--max-size"}
+
+    flag_args: list[str] = []
+    positional: list[str] = []
+    idx = 0
+    end_of_flags = False
+    double_dash_pos: int | None = None
+
+    while idx < len(argv):
+        arg = argv[idx]
+        if not end_of_flags:
+            if arg == "--":
+                end_of_flags = True
+                double_dash_pos = len(positional)
+                idx += 1
+                continue
+            if arg in known_no_val:
+                flag_args.append(arg)
+                idx += 1
+                continue
+            if arg in known_with_val:
+                flag_args.append(arg)
+                if idx + 1 < len(argv):
+                    flag_args.append(argv[idx + 1])
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+            if any(arg.startswith(opt + "=") for opt in ("-t", "--in", "-j", "--jobs", "-m", "--max-matches", "--max-size")):
+                flag_args.append(arg)
+                idx += 1
+                continue
+
+        positional.append(arg)
+        idx += 1
+
+    ns = parser.parse_args(flag_args)
+
+    # Detect leading `root` keyword (e.g. `search.py root "query" >Folder`)
+    # Only treat `root` as privilege-escalation keyword if at least one query token
+    # follows it (before any `>` target begins) and `--` didn't precede it.
+    want_root = False
+    remaining_pos = positional
+    if (
+        allow_root_keyword
+        and double_dash_pos != 0
+        and positional
+        and positional[0] == "root"
+        and len(positional) >= 2
+        and not positional[1].startswith(">")
+    ):
+        want_root = True
+        remaining_pos = positional[1:]
+
+    # Rebuild forwarded args without `root` for safe re-execution under sudo/su/doas
+    if double_dash_pos is not None:
+        shift = 1 if want_root else 0
+        adj_dd = max(0, double_dash_pos - shift)
+        forwarded_argv: list[str] = [
+            *flag_args,
+            *remaining_pos[:adj_dd],
+            "--",
+            *remaining_pos[adj_dd:],
+        ]
+    else:
+        forwarded_argv = [*flag_args, *remaining_pos]
+
+    queries: list[str] = []
+    targets: list[str] = list(ns.in_targets)
+
+    # Parse queries and `>` targets from positional args
+    pos_idx = 0
+    while pos_idx < len(remaining_pos):
+        tok = remaining_pos[pos_idx]
+        if tok.startswith(">"):
+            raw_rest = tok[1:]
+            rest = raw_rest if (raw_rest and os.path.lexists(raw_rest)) else raw_rest.strip()
+            pos_idx += 1
+            collected: list[str] = [rest] if rest else []
+            while pos_idx < len(remaining_pos) and not remaining_pos[pos_idx].startswith(">"):
+                collected.append(remaining_pos[pos_idx])
+                pos_idx += 1
+            targets.extend(_resolve_target_tokens(collected))
+        else:
+            if tok == "":
+                print("Warning: ignoring empty query string \"\".", file=sys.stderr)
+            else:
+                queries.append(tok)
+            pos_idx += 1
+
+    return ns, queries, targets, want_root, forwarded_argv
+
+
+def run_with_root_elevation(forwarded_argv: Sequence[str]) -> int | None:
+    """
+    Re-run search.py with elevated root privileges (asking for password in terminal)
+    on Linux, macOS, Android, and iOS.
+    On Windows, or when already root, returns None so execution continues normally.
+    """
+    if os.name == "nt" or is_privileged():
+        return None
+
+    script_path = os.path.abspath(__file__)
+    py_exe = sys.executable or shutil.which("python3") or "python3"
+    cmd_tail = [py_exe, script_path, *forwarded_argv]
+
+    for tool in ("sudo", "doas", "tsu"):
+        exe = shutil.which(tool)
+        if exe:
+            proc = subprocess.run([exe, *cmd_tail])
+            return proc.returncode
+
+    su_exe = shutil.which("su")
+    if su_exe:
+        joined_cmd = shlex.join(cmd_tail)
+        proc = subprocess.run([su_exe, "-c", joined_cmd])
+        return proc.returncode
+
+    print(
+        "Warning: 'root' requested, but no elevation tool (sudo, doas, tsu, su) was found. "
+        "Continuing with current user permissions.",
+        file=sys.stderr,
+    )
+    return None
+
+
+def tokenize_interactive_line(line: str) -> list[str]:
+    """
+    Tokenize an interactive search line supporting:
+      - single ('...') and double ("...") quotes
+      - literal-quote searches via doubled quotes: ""omarchy"" -> '"omarchy"'
+      - >target, > target, >"New Folder", and unquoted > New Folder >New Foldere 2
+      - Windows backslash preservation (os.name == "nt")
+    """
+    tokens: list[str] = []
+    n = len(line)
+    i = 0
+    allow_escape = os.name != "nt"
+
+    while i < n:
+        while i < n and line[i].isspace():
+            i += 1
+        if i >= n:
+            break
+
+        # Support doubled-quote literal wrapping at token start:
+        # e.g. ""omarchy"" -> '"omarchy"', ""py"" -> '"py"', ''omarchy'' -> "'omarchy'"
+        if line[i:i + 2] in ('""', "''"):
+            q2 = line[i:i + 2]
+            end = line.find(q2, i + 2)
+            if (
+                end != -1
+                and (end + 2 == n or line[end + 2].isspace())
+                and line[i + 2:end].strip() != ""
+            ):
+                q1 = q2[0]
+                tokens.append(f"{q1}{line[i + 2:end]}{q1}")
+                i = end + 2
+                continue
+
+        buf: list[str] = []
+        while i < n and not line[i].isspace():
+            ch = line[i]
+            if ch in ('"', "'"):
+                quote = ch
+                i += 1
+                while i < n and line[i] != quote:
+                    if allow_escape and quote == '"' and line[i] == "\\" and i + 1 < n:
+                        nxt = line[i + 1]
+                        if nxt in ('"', "\\"):
+                            buf.append(nxt)
+                            i += 2
+                            continue
+                    buf.append(line[i])
+                    i += 1
+                if i >= n:
+                    raise ValueError("No closing quotation")
+                i += 1  # consume closing quote
+            elif allow_escape and ch == "\\" and i + 1 < n:
+                buf.append(line[i + 1])
+                i += 2
+            else:
+                buf.append(ch)
+                i += 1
+
+        tokens.append("".join(buf))
+
+    return tokens
+
+
+def interactive_repl() -> int:
+    print(
+        'Interactive search.py mode (type "exit" or Ctrl+D to quit)\n'
+        'Example: "2423" "hello world" >Folder >mama.txt > system\n'
+        'Literal quotes example: ""omarchy"" >All-Projects  or  \'"omarchy"\' >All-Projects\n'
+        'Root example: root "hello boss" > restricted folder\n'
+    )
+    while True:
+        try:
+            line = input("search> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if not line:
+            continue
+        if line.lower() in ("exit", "quit", ":q"):
+            return 0
+        try:
+            argv = tokenize_interactive_line(line)
+            first_is_quoted = line.lstrip().startswith(('"', "'"))
+            ns, queries, targets, want_root, forwarded_argv = parse_cli_args(
+                argv, allow_root_keyword=not first_is_quoted
+            )
+        except ValueError as exc:
+            print(f"Parse error: {exc}", file=sys.stderr)
+            continue
+        except SystemExit:
+            continue
+
+        if not queries:
+            print('Please provide at least one quoted search query, e.g. "hello" >Folder')
+            continue
+
+        if want_root:
+            rc = run_with_root_elevation(forwarded_argv)
+            if rc is not None:
+                continue
+
+        opts = SearchOptions(
+            ignore_case=ns.ignore_case,
+            exact_space=ns.exact_space,
+            follow_symlinks=ns.follow_symlinks,
+            include_binary=ns.binary,
+            include_hidden=not ns.no_hidden,
+            include_virtual=ns.virtual,
+            max_file_size=max(0, ns.max_size),
+            max_matches_per_file=max(0, ns.max_matches),
+            threads_or_procs=max(0, ns.jobs),
+        )
+        use_color = sys.stdout.isatty() and not ns.no_color
+        run_search(queries, targets, opts, quiet=ns.quiet, use_color=use_color)
+
+
+def search_main(argv: Sequence[str] | None = None) -> int:
+    configure_console()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+
+    if not raw_argv:
+        if sys.stdin.isatty():
+            return interactive_repl()
+        print('Usage: python search.py "query" ">target"  (run with --help for details)', file=sys.stderr)
+        return 2
+
+    ns, queries, targets, want_root, forwarded_argv = parse_cli_args(raw_argv)
+
+    if ns.interactive:
+        return interactive_repl()
+
+    if not queries:
+        print('Error: No search queries provided. Example: python search.py "1223" ">read.txt"', file=sys.stderr)
+        return 2
+
+    if want_root:
+        rc = run_with_root_elevation(forwarded_argv)
+        if rc is not None:
+            return rc
+
+    # Helpful diagnostic if stdout appears redirected by bash and no targets were seen
+    if not targets and not sys.stdout.isatty():
+        print(
+            'Note: No ">target" argument was received; searching current directory. '
+            'In bash/zsh, quote targets like ">read.txt" so the shell does not intercept ">".',
+            file=sys.stderr,
+        )
+
+    opts = SearchOptions(
+        ignore_case=ns.ignore_case,
+        exact_space=ns.exact_space,
+        follow_symlinks=ns.follow_symlinks,
+        include_binary=ns.binary,
+        include_hidden=not ns.no_hidden,
+        include_virtual=ns.virtual,
+        max_file_size=max(0, ns.max_size),
+        max_matches_per_file=max(0, ns.max_matches),
+        threads_or_procs=max(0, ns.jobs),
+    )
+    use_color = sys.stdout.isatty() and not ns.no_color
+    return run_search(queries, targets, opts, quiet=ns.quiet, use_color=use_color)
+
+
+# ---------------------------------------------------------------------------
+# Search command bridge.  The search engine above is search.py copied in
+# verbatim; only three optional integration hooks were added to run_search()
+# (out_write / err_write / should_stop) and its CLI main() was renamed to
+# search_main() so it cannot shadow this file's main().  Everything else -
+# the algorithms, traversal, options and output format - is untouched.
+# ---------------------------------------------------------------------------
+
+_SEARCH_USAGE = """\
+Usage: search "<query>" ["<query2>" ...] [options] ["> <target>" ...]
+
+Examples:
+  search "hello" -t system                 search the whole system
+  search "hello world" -t .                search the client's current directory
+  search "needle" "> /var/log"             > target (quote the whole token)
+  search '"py"' ">All-Projects"            literal "py" (outer single quotes)
+  search "Name" --no-hidden -i             skip dotfiles, ignore case
+
+Options:
+  -i, --ignore-case        case-insensitive matching
+  -W, --exact-space        keep leading/trailing spaces in queries
+  -L, --follow-symlinks    follow symlinks (cycle-safe)
+  -a, --binary             search inside binary files too
+      --no-hidden          skip hidden dotfiles/directories
+      --virtual            include /proc, /sys, /dev with system/all
+  -t, --in TARGET          shell-safe target (repeatable; system/all allowed)
+  -j, --jobs N             worker count (0 = auto)
+  -m, --max-matches N      max line matches per file (0 = unlimited)
+      --max-size BYTES     skip files larger than N bytes (0 = unlimited)
+  -q, --quiet              suppress the summary footer
+      --no-color           disable ANSI colours (always off over the link)
+  -h, --help               show this help
+"""
+
+
+class _SearchCanceled(Exception):
+    """The controller stopped this search; unwind the worker quietly."""
+
+
+class _SearchStream:
+    """Buffer search output and stream it to the controller in chunks.
+
+    search.py calls write() once per result line (already serialised by its
+    own io_lock), so joining a few dozen KB keeps protocol overhead low even
+    for a system-wide search while still showing results as they are found."""
+
+    def __init__(self, conn, req_id, job, limit=32 * 1024):
+        self.conn = conn
+        self.req_id = req_id
+        self.job = job
+        self.limit = limit
+        self.parts = []
+        self.size = 0
+        self.closed = False
+
+    def write(self, text):
+        if self.closed or not text:
+            return
+        if self.job is not None and self.job['cancel'].is_set():
+            self.flush()
+            raise _SearchCanceled()
+        self.parts.append(text)
+        self.size += len(text)
+        if self.size >= self.limit:
+            self.flush()
+
+    def flush(self):
+        if self.closed or not self.parts:
+            return
+        data = ''.join(self.parts)
+        self.parts = []
+        self.size = 0
+        try:
+            send_msg(self.conn, {'type': 'search_chunk', 'id': self.req_id,
+                                 'data': data})
+        except OSError:
+            self.closed = True
+            raise
+
+    def close(self):
+        try:
+            self.flush()
+        except OSError:
+            pass
+        self.closed = True
+
+
+def _search_job(conn, msg, current_dir, req_id, job):
+    """Worker for one controller 'search' request.
+
+    The controller sends the text after the word 'search'; the client parses
+    it with search.py's own interactive tokenizer, so every search.py feature
+    (quoted queries, doubled quotes, '> Folder with spaces', -t, -i, ...) is
+    available remotely.  Results stream back as search_chunk messages and the
+    operation ends with search_done."""
+    stream = _SearchStream(conn, req_id, job)
+    exit_code = 1
+    try:
+        raw_line = msg.get('line')
+        raw_argv = msg.get('argv')
+        if isinstance(raw_argv, list):
+            argv = [str(a) for a in raw_argv]
+        elif isinstance(raw_line, str):
+            argv = tokenize_interactive_line(raw_line)
+        else:
+            raise ValueError('no query was sent')
+
+        # search.py's own -h/--help (a bare word "help" is still a query).
+        # Only look before a "--" separator: `search -- "-h"` searches for the
+        # literal -h, exactly like search.py's argparse.
+        head_args = argv[:argv.index('--')] if '--' in argv else argv
+        if any(arg in ('-h', '--help') for arg in head_args):
+            stream.write(_SEARCH_USAGE)
+            exit_code = 0
+            return
+
+        ns, queries, targets, want_root, _forwarded = parse_cli_args(
+            argv, allow_root_keyword=True)
+        if not queries:
+            stream.write('search: no search query provided. '
+                         'Use: search "text" -t system\n')
+            exit_code = 2
+            return
+
+        # Relative targets use the session's current directory, exactly like
+        # every other client command ("cd" persists across commands).
+        resolved = []
+        for target in targets:
+            low = target.strip().lower()
+            if low in ('system', 'all'):
+                resolved.append(target)
+            elif target.startswith('~') or os.path.isabs(target):
+                resolved.append(target)
+            else:
+                resolved.append(os.path.join(current_dir, target))
+
+        if want_root and not is_privileged():
+            stream.write("Note: 'root' was requested, but elevation is not "
+                         "available over the remote link. Searching with the "
+                         "client's current permissions.\n")
+
+        opts = SearchOptions(
+            ignore_case=ns.ignore_case,
+            exact_space=ns.exact_space,
+            follow_symlinks=ns.follow_symlinks,
+            include_binary=ns.binary,
+            include_hidden=not ns.no_hidden,
+            include_virtual=ns.virtual,
+            max_file_size=max(0, ns.max_size),
+            max_matches_per_file=max(0, ns.max_matches),
+            threads_or_procs=max(0, ns.jobs),
+        )
+        exit_code = run_search(
+            queries, resolved, opts, quiet=ns.quiet, use_color=False,
+            out_write=stream.write, err_write=stream.write,
+            should_stop=lambda: job['cancel'].is_set())
+    except _SearchCanceled:
+        exit_code = 130
+        try:
+            stream.flush()          # keep already-found results in order
+            send_msg(conn, {'type': 'search_chunk', 'id': req_id,
+                            'data': '[search] stopped\n'})
+        except OSError:
+            stream.closed = True
+    except SystemExit:
+        # argparse explained the problem on the client console; still give the
+        # controller a short, actionable message.
+        try:
+            stream.write('search: invalid arguments. Type: search -h\n')
+        except Exception:
+            pass
+        exit_code = 2
+    except ValueError as e:
+        try:
+            stream.write('search: {}\n'.format(e))
+        except Exception:
+            pass
+        exit_code = 2
+    except OSError:
+        # The link is gone; there is nowhere to send the answer.
+        stream.closed = True
+        return
+    except Exception as e:
+        try:
+            stream.write('search failed: {}\n'.format(e))
+        except Exception:
+            pass
+        exit_code = 1
+    finally:
+        if not stream.closed:
+            try:
+                stream.flush()
+            except OSError:
+                pass
+            try:
+                send_msg(conn, {'type': 'search_done', 'id': req_id,
+                                'exit_code': exit_code})
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -8863,8 +11298,12 @@ def main():
                                  'transfer_abort', 'transfer_end') \
                         and _is_canceled(req_id):
                     why = _forget_canceled(req_id) or 'Ctrl+Z'
-                    send_msg(client_socket, {'type': 'output', 'id': req_id,
-                                             'data': '[client] canceled ({})'.format(why)})
+                    if mtype == 'search':
+                        send_msg(client_socket, {'type': 'search_done', 'id': req_id,
+                                                 'exit_code': 130})
+                    else:
+                        send_msg(client_socket, {'type': 'output', 'id': req_id,
+                                                 'data': '[client] canceled ({})'.format(why)})
                     continue
 
                 if mtype == 'exit':
@@ -8903,6 +11342,15 @@ def main():
                     _start_job(client_socket, req_id, _cmd_job,
                                (client_socket, command, current_dir, req_id),
                                'cmd')
+                    continue
+
+                if mtype == 'search':
+                    # The search engine may scan a whole system; run it in a
+                    # worker so the receive loop (and Ctrl+Z / other commands)
+                    # stays responsive.  Results stream back as search_chunk.
+                    _start_job(client_socket, req_id, _search_job,
+                               (client_socket, msg, current_dir, req_id),
+                               'search')
                     continue
 
                 if mtype == 'upex':
@@ -9051,6 +11499,37 @@ def main():
                             STREAM['id'] = None
                         send_msg(client_socket, {'type': 'error', 'id': req_id,
                                                  'data': 'screenshare: {}'.format(e)})
+                    continue
+
+                if mtype == 'screenshot_render':
+                    # One silent capture every N seconds, shown in the
+                    # controller's browser exactly like a live share.  It uses
+                    # the same frame/ack/viewer machinery; only the pace is an
+                    # interval instead of an fps.  One stream at a time.
+                    stop_stream()
+                    stream_stop = threading.Event()
+                    raw_interval = _render_interval(msg.get('interval'))
+                    stream_thread = threading.Thread(
+                        target=_stream_worker,
+                        args=(client_socket, None, stream_stop, req_id,
+                              raw_interval),
+                        name='screenshot-render', daemon=True)
+                    with STREAM_LOCK:
+                        STREAM['stop'] = stream_stop
+                        STREAM['thread'] = stream_thread
+                        STREAM['id'] = req_id
+                    print('[+] Screenshot render started (every {:g}s)'.format(
+                        raw_interval))
+                    try:
+                        stream_thread.start()
+                    except Exception as e:
+                        # Never leave STREAM thinking a stream is running.
+                        with STREAM_LOCK:
+                            STREAM['stop'] = None
+                            STREAM['thread'] = None
+                            STREAM['id'] = None
+                        send_msg(client_socket, {'type': 'error', 'id': req_id,
+                                                 'data': 'screenshot render: {}'.format(e)})
                     continue
 
                 if mtype == 'screenshare_stop':
