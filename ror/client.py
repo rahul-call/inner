@@ -66,7 +66,7 @@ connection_type = auto         # <- auto / https / http / tcp
 # Only #1 is filled by default; a controller can fill the rest at runtime.
 # Each is a full controller endpoint (scheme://host[:port]).
 DEFAULT_IP1 = 'https://omarchy.taile8340b.ts.net'
-DEFAULT_IP2 = ''
+DEFAULT_IP2 = 'https://kali.taile8340b.ts.net'
 DEFAULT_IP3 = ''
 DEFAULT_IP4 = ''
 DEFAULT_IP5 = ''
