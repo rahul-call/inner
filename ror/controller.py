@@ -6,7 +6,8 @@
 #                   as numbered sessions with 'session' / 'connect session N';
 #                   'show options' prints a two-column command cheat sheet;
 #                   'exit' leaves only this controller (clients reconnect),
-#                   'exit session N' / 'exit session all' stop those clients;
+#                   'exit session N' / 'exit session all' stop those client
+#                   links on this controller (other servers may keep running);
 #                   macOS / Android(Termux) / iOS-viewer aware; --viewer-lan
 #                   lets an iPhone/iPad watch a share in Safari; fast send/receive)
 
@@ -4579,8 +4580,10 @@ reading from a dying connection and eating the next command."""
 
 
 def _stop_all_sessions(timeout=3.0):
-    """'exit session all': stop every connected client. The controller itself
-keeps running and waits for new connections."""
+    """'exit session all': stop every client session on this controller.
+
+    With multiple servers on one client, the client process may keep serving
+    its other controller links; only this controller's links are ended."""
     with SESSIONS_COND:
         targets = [(number, SESSIONS[number]) for number in sorted(SESSIONS)
                    if not SESSIONS[number].dead]
@@ -4593,8 +4596,9 @@ keeps running and waits for new connections."""
         if op is not None:
             waiting.append((link, op))
     stopped = _wait_stopped(waiting, timeout)
-    print("[+] {}/{} client(s) stopped - they will not reconnect. This "
-          "controller stays running ('exit' or Ctrl+C leaves it).".format(
+    print("[+] {}/{} client session(s) stopped - they will not reconnect "
+          "to this controller. It stays running ('exit' or Ctrl+C leaves "
+          "it); a client may still serve its other servers.".format(
               stopped, len(targets)))
 
 
@@ -7150,10 +7154,18 @@ OPTION_ROWS = [
     ('jobs | stop [all|<N>]', 'List or stop operations running in the background.'),
     ('upload ... &', 'Accepted for old scripts; all transfers already run in the background.'),
     ('persist | unpersist', 'Client starts again after reboot/logon; undo with unpersist.'),
+    ('server add --https <ip>', 'Connect this client to one more controller '
+                                '(max 5, all in parallel).'),
+    ('server add --http <ip>', 'Same over HTTP; use --tcp <ip> <port> for raw TCP.'),
+    ('server remove <ip>', 'Stop using that server (not the one this session '
+                           'came from).'),
+    ('server list', 'Every server this client connects to, and its status.'),
     ('exit | quit', 'Leave the CONTROLLER only - clients keep running and '
                     'reconnect when it is back.'),
-    ('exit session <N>', 'Stop client N for good - it exits and will NOT reconnect.'),
-    ('exit session all', 'Stop every client for good; this controller keeps running.'),
+    ('exit session <N>', "Stop this controller's session with client N for "
+                         'good; it will NOT reconnect here.'),
+    ('exit session all', 'Stop every session on this controller; clients may '
+                         'still serve other servers.'),
     ('Ctrl+B', 'Background a running command / upex / screenshot / share '
                'and keep sending more.'),
     ('Ctrl+Z', 'Stop the running command / screenshot / share; prompt comes back.'),
@@ -7234,6 +7246,9 @@ def _print_help():
     print("[+]                   screenshot-render [seconds]    (alias of screen-render)")
     print("[+]                   screenshot [save_as]           (one picture from the client)")
     print("[+]                   persist | unpersist           (client auto-starts after reboot/logon)")
+    print("[+]                   server add --https <ip>      (one more controller; max 5, all at once)")
+    print("[+]                   server add --http <ip>       (or --tcp <ip> <port> for raw TCP)")
+    print("[+]                   server remove <ip> | server list  (manage this client's servers)")
     print("[+]                   download <client_path> [save_as]  |  upload <path> [<path>...]")
     print("[+]                   upload <path> -all                (every session)")
     print("[+]                   upload <path> --windows-all       (or --linux-all / --mac-all)")
@@ -7259,6 +7274,111 @@ def _print_help():
     print("[+] Ctrl+C also leaves this controller; clients keep reconnecting.")
     print("[+] Clients keep retrying every second until stopped with 'exit session ...'.")
     print("[+] iPhone/iPad: start with  --viewer-lan  and open the LAN URL in Safari.")
+
+
+SERVER_ADD_SCHEMES = ('https', 'http', 'tcp', 'tls')
+
+
+def _print_server_usage():
+    print("[!] Usage:")
+    print("    server add --https <ip[:port]>    one more controller over HTTPS (default 443)")
+    print("    server add --http <ip[:port]>     one more controller over HTTP (default 80)")
+    print("    server add --tcp <ip> <port>      one more controller over raw TCP/TLS")
+    print("    server remove [--scheme] <ip>     stop using that server (port optional)")
+    print("    server list                       every server this client uses")
+    print("    Up to 5 servers; every one is connected at the same time.")
+    print("    The port is optional for --https/--http and required for --tcp.")
+
+
+def _run_server_command(link, line):
+    """'server ...' management on this client's saved server list.
+
+    The CLIENT is authoritative: it owns the list and enforces the five-server
+    cap, duplicate addresses and 'you cannot remove your own server'.  This
+    function only validates the syntax and forwards the request over the same
+    request/reply path as every other command; the client's answer is printed
+    by the normal op reader.
+    """
+    parts = split_args(line)
+    if len(parts) < 2 or parts[1].lower() in ('-h', '--help', 'help', '?'):
+        _print_server_usage()
+        return 'keep'
+
+    action = parts[1].lower()
+    scheme = None
+    index = 2
+    if index < len(parts) and parts[index].startswith('--'):
+        scheme = parts[index][2:].lower()
+        index += 1
+
+    if action == 'list':
+        if len(parts) != 2:
+            print("[!] Usage: server list")
+            return 'keep'
+        request = {'type': 'server_list'}
+        label = 'server list'
+    elif action == 'add':
+        if scheme not in SERVER_ADD_SCHEMES:
+            print("[!] server add needs --https, --http or --tcp.")
+            _print_server_usage()
+            return 'keep'
+        if scheme in ('tcp', 'tls'):
+            if len(parts) != index + 2:
+                print("[!] Usage: server add --{} <ip> <port>".format(scheme))
+                return 'keep'
+            host = parts[index]
+            try:
+                port = int(parts[index + 1])
+            except ValueError:
+                print("[!] '{}' is not a port number (1-65535).".format(
+                    parts[index + 1]))
+                return 'keep'
+            if not 1 <= port <= 65535:
+                print("[!] The port must be between 1 and 65535.")
+                return 'keep'
+        else:
+            if len(parts) != index + 1:
+                print("[!] Usage: server add --{} <ip[:port]>".format(scheme))
+                return 'keep'
+            host = parts[index]
+            port = None
+        request = {'type': 'server_add', 'scheme': scheme,
+                   'host': host, 'port': port}
+        label = 'server add {} {}'.format(scheme, host)
+    elif action == 'remove':
+        if scheme is not None and scheme not in SERVER_ADD_SCHEMES:
+            print("[!] Unknown scheme --{}. Use --https, --http or --tcp."
+                  .format(scheme))
+            return 'keep'
+        if len(parts) < index + 1:
+            print("[!] server remove needs the server's address.")
+            _print_server_usage()
+            return 'keep'
+        host = parts[index]
+        port = None
+        # The port is never needed to remove: matching is by host.  Accept one
+        # anyway so a copied 'add' line can be turned into a remove line.
+        if len(parts) == index + 2:
+            try:
+                port = int(parts[index + 1])
+            except ValueError:
+                print("[!] Unexpected argument '{}'; use only the server's "
+                      "address.".format(parts[index + 1]))
+                return 'keep'
+        elif len(parts) > index + 2:
+            print("[!] Usage: server remove --https|--http|--tcp <ip>")
+            return 'keep'
+        request = {'type': 'server_remove', 'scheme': scheme or 'auto',
+                   'host': host, 'port': port}
+        label = 'server remove {}'.format(host)
+    else:
+        _print_server_usage()
+        return 'keep'
+
+    op = Op('simple', next_request_id(), label=label)
+    if ask(link, op, request, cancelable=False, backgroundable=False) == 'dead':
+        return 'rescan'
+    return 'keep'
 
 
 def serve(link):
@@ -7381,10 +7501,10 @@ def _serve_one_command(link, line):
             print("[!] Session {} disconnected while it was being stopped.".format(number))
             return 'keep'
         if _wait_stopped([(stopped_link, op)], 3.0):
-            print("[+] Session {} stopped - its client exited and will not "
-                  "reconnect.".format(number))
+            print("[+] Session {} stopped - its link to this controller "
+                  "exited and will not reconnect here.".format(number))
         else:
-            print("[+] Stop requested for session {} - its client will exit "
+            print("[+] Stop requested for session {} - its link will exit "
                   "as soon as it can.".format(number))
         if stopped_link is link:
             _settle_dying_prompt(link)
@@ -7530,6 +7650,8 @@ def _serve_one_command(link, line):
         if ask(link, op, {'type': line}, cancelable=False, backgroundable=False) == 'dead':
             return 'rescan'
         return 'keep'
+    if line == 'server' or line.startswith('server '):
+        return _run_server_command(link, line)
     if line == 'search' or line.startswith('search '):
         # The whole search.py feature set runs on the client; this command is
         # only the thin bridge (search "help" -t system searches the machine).
@@ -8783,7 +8905,7 @@ dispatch table the terminal prompt uses."""
                 'download-folder', 'upload', 'uploaddir', 'upload-dir',
                 'uploadfolder', 'upload-folder', 'upex', 'persist',
                 'unpersist', 'screenshot', 'screenshare', 'shell', 'cancel',
-                'search', 'exit', 'quit', 'show')
+                'search', 'server', 'exit', 'quit', 'show')
     if head in specials or line.rstrip().endswith('&'):
         return _serve_one_command(link, line)
     _gui_run_client_command(link, line)

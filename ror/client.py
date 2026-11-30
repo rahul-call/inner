@@ -62,7 +62,16 @@ http = 'http'
 https = 'https'
 connection_type = auto         # <- auto / https / http / tcp
 
-DEFAULT_IP = 'https://omarchy.taile8340b.ts.net'
+# Multiple controllers: up to five servers are connected at the same time.
+# Only #1 is filled by default; a controller can fill the rest at runtime.
+# Each is a full controller endpoint (scheme://host[:port]).
+DEFAULT_IP1 = 'https://mxxxxxxxxxxxxxxxxx40b.ts.net'
+DEFAULT_IP2 = ''
+DEFAULT_IP3 = ''
+DEFAULT_IP4 = ''
+DEFAULT_IP5 = ''
+DEFAULT_IP = DEFAULT_IP1          # backwards-compatible single-target default
+MAX_SERVERS = 5                   # hard cap from multiple_server.txt
 DEFAULT_PORT = 4444
 RETRY_DELAY = 1               # seconds between reconnect attempts
 CONNECT_TIMEOUT = 3           # seconds a TCP connect may take before we retry
@@ -111,9 +120,9 @@ FRAME_ACK_STALL = 6.0         # no ack for this long -> continue (old controller
 # never spin a capture loop or sleep for days.
 SCREENSHOT_RENDER_MIN_INTERVAL = 0.5
 SCREENSHOT_RENDER_MAX_INTERVAL = 3600.0
-# One stable id per client process.  The controller uses it to recognise a
-# reconnect of the same machine, keep its session number and replace the old
-# (possibly half-dead) link immediately instead of opening an inactive session.
+# Fallback identity for direct/raw test connections.  Every live controller
+# link uses its own `LinkState.instance_id` instead, so the controller can
+# recognise a reconnect of that link without ever confusing two controllers.
 INSTANCE_ID = secrets.token_hex(16)
 SEND_TIMEOUT = 2              # seconds one blocking send() may park in the kernel
 SEND_CHUNK = 512 * 1024       # write in bounded pieces so a stuck peer can't park a thread
@@ -569,22 +578,120 @@ def recv_exact(conn, n, stall=False, deadline=None):
     return b''.join(chunks)
 
 
-SEND_LOCK = threading.Lock()    # one writer at a time: frames and replies
-CANCELED = {}                   # request ids the controller stopped -> why (Ctrl+Z/stop)
-CANCELED_LOCK = threading.Lock()
-DEFERRED = deque()              # requests that arrived while a command was running
-DEFERRED_BYTES = 0              # running total of the weights in DEFERRED (O(1) bound check)
+def _normalize_server_host(host):
+    """Canonical host used for duplicate detection and the 'own server' check.
+
+    The spec says an IP is unique and removal matches by IP even without a
+    port, so only the host part participates: case-insensitive, brackets and a
+    trailing DNS dot removed.  Ports and schemes deliberately do not matter.
+    """
+    value = str(host or '').strip()
+    if value.startswith('[') and value.endswith(']'):
+        value = value[1:-1]
+    return value.rstrip('.').casefold()
+
+
+def _server_key(entry):
+    return _normalize_server_host((entry or {}).get('host'))
+
+
+class LinkState:
+    """All mutable state owned by one controller link.
+
+    client.py used to keep this state in module globals, which was correct for
+    exactly one controller.  Every field here belongs to one link: its receive
+    loop, job workers, stream/shell threads and download worker all share it,
+    while a second controller gets a separate object.  That is what makes the
+    controllers truly parallel instead of serializing on one lock or stealing
+    each other's request ids.
+    """
+    __slots__ = (
+        'entry', 'key', 'instance_id', 'thread', 'sock', 'transport',
+        'stop_event', 'exited', 'ever_connected',
+        'send_lock', 'stream_lock', 'stream',
+        'frame_ack_lock', 'frame_ack_cond', 'frame_ack', 'link_features',
+        'jobs', 'jobs_lock', 'canceled', 'canceled_lock',
+        'deferred', 'deferred_bytes',
+        'outgoing', 'outgoing_lock', 'incoming', 'incoming_lock',
+        'shell_busy', 'shell_lock', 'shell_cancel', 'shell_sock', 'shell_thread',
+        'prev_dir', 'current_dir',
+    )
+
+    def __init__(self, entry, instance_id=None):
+        self.entry = dict(entry)
+        self.key = _server_key(self.entry)
+        # Per-link instance id: a reconnect of this link resumes its session,
+        # but two links from this process (even to the same controller) can
+        # never be mistaken for a resume of each other.
+        self.instance_id = instance_id or secrets.token_hex(16)
+        self.thread = None
+        self.sock = None
+        self.transport = '?'
+        self.stop_event = threading.Event()
+        self.exited = threading.Event()
+        self.ever_connected = False
+        self.send_lock = threading.Lock()      # one writer: frames and replies
+        self.stream_lock = threading.Lock()
+        self.stream = {'thread': None, 'stop': None, 'id': None}
+        self.frame_ack_lock = threading.Lock()
+        self.frame_ack_cond = threading.Condition(self.frame_ack_lock)
+        self.frame_ack = {'active': False, 'id': None, 'sent': 0, 'acked': 0,
+                          'token': None}
+        self.link_features = {'frame_ack': False}
+        self.jobs = {}                         # request id -> job dict
+        self.jobs_lock = threading.Lock()
+        self.canceled = {}                     # stopped ids -> why
+        self.canceled_lock = threading.Lock()
+        self.deferred = deque()                # requests read during a command
+        self.deferred_bytes = 0
+        self.outgoing = {}                     # download transfer id -> Event
+        self.outgoing_lock = threading.Lock()
+        self.incoming = {}                     # upload transfer id -> state
+        self.incoming_lock = threading.Lock()
+        self.shell_busy = threading.Lock()     # one shell per controller link
+        self.shell_lock = threading.Lock()
+        self.shell_cancel = threading.Event()
+        self.shell_sock = [None]
+        self.shell_thread = [None]
+        self.prev_dir = None                   # 'cd -' is per controller too
+        self.current_dir = os.getcwd()
+
+
+# A real, fully-formed state used only by direct/internal calls that do not
+# pass one (older unit tests and helpers such as _set_link_features(ack)).
+# Production links always pass their own state, so this object never carries a
+# live connection.
+_DEFAULT_STATE = LinkState({'scheme': 'auto', 'host': 'default.invalid',
+                            'port': 0})
+
+
+def _state_or_default(state=None):
+    return _DEFAULT_STATE if state is None else state
+
+
+# Backwards-compatible aliases.  The *_LOCK names are the same objects the
+# default state uses: code that calls a helper without a state (tests) still
+# sees one coherent set of globals, while production passes state explicitly.
+SEND_LOCK = _DEFAULT_STATE.send_lock
+CANCELED = _DEFAULT_STATE.canceled
+CANCELED_LOCK = _DEFAULT_STATE.canceled_lock
+DEFERRED = _DEFAULT_STATE.deferred
 MAX_DEFERRED = 32               # bound queued requests so a slow command cannot OOM
 MAX_DEFERRED_BYTES = 128 * 1024 * 1024
+ACTIVE_JOBS = _DEFAULT_STATE.jobs
+ACTIVE_JOBS_LOCK = _DEFAULT_STATE.jobs_lock
 
 # Concurrent command jobs.  A long command or upex must not pin the receive
 # loop: the controller can press Ctrl+B (or just start another operation) and
 # keep sending requests while the first one still runs on the client.  Each
 # request gets its own worker and its own cancel event, so several long
 # processes can run side by side and Ctrl+Z stops exactly the right one.
-ACTIVE_JOBS = {}                # request id -> job dict
-ACTIVE_JOBS_LOCK = threading.Lock()
-MAX_ACTIVE_JOBS = 32            # bound concurrent processes on a small device
+MAX_ACTIVE_JOBS = 32            # bound concurrent processes per controller
+MAX_TOTAL_ACTIVE_JOBS = 64      # ... and across all 5 controllers (small device)
+TOTAL_ACTIVE_JOBS = 0
+TOTAL_ACTIVE_JOBS_LOCK = threading.Lock()
+PERSISTENT_JOBS = {}            # id(job) -> job; upex jobs that outlive their link
+PERSISTENT_JOBS_LOCK = threading.Lock()
 
 
 def _new_job(req_id):
@@ -597,26 +704,61 @@ def _new_job(req_id):
         'killed': False,        # set by the receive loop when it cancels us
         'persist': False,       # upex only: survive exit/link loss/session exit
         'lock': threading.Lock(),
+        'state': None,          # LinkState that owns this request
+        'counted': False,       # counted in TOTAL_ACTIVE_JOBS
     }
 
 
-def _register_job(job):
+def _register_job(job, state=None):
     """Publish a job so a later 'cancel' can find it. Returns False if full."""
     if not _valid_req_id(job['id']):
         return True             # no id: it can run but cannot be canceled
-    with ACTIVE_JOBS_LOCK:
-        if len(ACTIVE_JOBS) >= MAX_ACTIVE_JOBS:
+    global TOTAL_ACTIVE_JOBS
+    state = _state_or_default(state)
+    with state.jobs_lock:
+        if len(state.jobs) >= MAX_ACTIVE_JOBS:
             return False
-        ACTIVE_JOBS[job['id']] = job
-        return True
+        with TOTAL_ACTIVE_JOBS_LOCK:
+            if TOTAL_ACTIVE_JOBS >= MAX_TOTAL_ACTIVE_JOBS:
+                return False
+            previous = state.jobs.get(job['id'])
+            if previous is not None and previous is not job:
+                # A persistent upex app can outlive the controller session
+                # that started it; a restarted controller numbers requests
+                # from 1 again and can collide with it.  The old app keeps
+                # running, but it must stop counting toward the cap because
+                # the new job takes over its id (and its unregister call will
+                # no longer find itself in state.jobs).
+                if previous.get('counted'):
+                    TOTAL_ACTIVE_JOBS = max(0, TOTAL_ACTIVE_JOBS - 1)
+                    previous['counted'] = False
+            TOTAL_ACTIVE_JOBS += 1
+            job['counted'] = True
+        job['state'] = state
+        state.jobs[job['id']] = job
+    if job.get('persist'):
+        with PERSISTENT_JOBS_LOCK:
+            # A dict job is unhashable, so key the registry by object identity;
+            # request ids repeat across the five independent controllers.
+            PERSISTENT_JOBS[id(job)] = job
+    return True
 
 
-def _unregister_job(job):
+def _unregister_job(job, state=None):
     if not _valid_req_id(job['id']):
         return
-    with ACTIVE_JOBS_LOCK:
-        if ACTIVE_JOBS.get(job['id']) is job:
-            del ACTIVE_JOBS[job['id']]
+    global TOTAL_ACTIVE_JOBS
+    state = state or job.get('state') or _DEFAULT_STATE
+    with state.jobs_lock:
+        if state.jobs.get(job['id']) is job:
+            del state.jobs[job['id']]
+            if job.get('counted'):
+                with TOTAL_ACTIVE_JOBS_LOCK:
+                    TOTAL_ACTIVE_JOBS = max(0, TOTAL_ACTIVE_JOBS - 1)
+                    job['counted'] = False
+    if job.get('persist'):
+        with PERSISTENT_JOBS_LOCK:
+            PERSISTENT_JOBS.pop(id(job), None)
 
 
 def _cancel_job(job, why='Ctrl+Z'):
@@ -633,8 +775,8 @@ def _cancel_job(job, why='Ctrl+Z'):
             pass
 
 
-def _cancel_all_jobs(why, include_persistent=True):
-    """Cancel running commands.
+def _cancel_all_jobs(why, include_persistent=True, state=None):
+    """Cancel this link's running commands.
 
     ``include_persistent=False`` is used by controller exit / lost link /
     session exit: an upex app (job['persist']) must keep running in those
@@ -643,8 +785,9 @@ def _cancel_all_jobs(why, include_persistent=True):
     directly.
     The legacy id-less ``cmd_kill`` keeps the default so 'stop' still works.
     """
-    with ACTIVE_JOBS_LOCK:
-        jobs = list(ACTIVE_JOBS.values())
+    state = _state_or_default(state)
+    with state.jobs_lock:
+        jobs = list(state.jobs.values())
     for job in jobs:
         if not include_persistent and job.get('persist'):
             continue
@@ -652,9 +795,9 @@ def _cancel_all_jobs(why, include_persistent=True):
 
 
 def _persistent_jobs():
-    """upex jobs that must outlive the controller link (cleanup helper)."""
-    with ACTIVE_JOBS_LOCK:
-        return [job for job in ACTIVE_JOBS.values() if job.get('persist')]
+    """upex jobs that must outlive their controller link (cleanup helper)."""
+    with PERSISTENT_JOBS_LOCK:
+        return list(PERSISTENT_JOBS.values())
 
 
 def _wait_persistent_jobs():
@@ -731,12 +874,15 @@ def send_msg(conn, obj):
     would interleave and desync the whole protocol."""
     payload = json.dumps(obj, separators=(',', ':')).encode('utf-8')
     header = len(payload).to_bytes(4, 'big')
-    # One buffer under the lock: if this fails part-way the connection is
-    # retired; the controller must never interpret the next message as the
-    # tail of a previous one.  Large payloads (file chunks, screenshots) are
-    # sent as header + payload views so prepending four bytes does not copy
-    # the whole message; small chatty messages keep the single-send path.
-    with SEND_LOCK:
+    # One buffer under the link's lock: if this fails part-way the connection
+    # is retired; the controller must never interpret the next message as the
+    # tail of a previous one.  A separate lock per controller means a large
+    # upload/share on one server never delays a reply on another.  Large
+    # payloads (file chunks, screenshots) are sent as header + payload views
+    # so prepending four bytes does not copy the whole message; small chatty
+    # messages keep the single-send path.
+    lock = getattr(getattr(conn, 'state', None), 'send_lock', SEND_LOCK)
+    with lock:
         if len(payload) < 256 * 1024:
             _send_chunked(conn, header + payload)
         else:
@@ -750,30 +896,33 @@ def _valid_req_id(req_id):
     return isinstance(req_id, (str, int, float, bool))
 
 
-def _mark_canceled(req_id, why='Ctrl+Z'):
+def _mark_canceled(req_id, why='Ctrl+Z', state=None):
     """Remember a canceled request so it is skipped when the client picks it up."""
     if req_id is None or not _valid_req_id(req_id):
         return
-    with CANCELED_LOCK:
-        CANCELED[req_id] = why
-        if len(CANCELED) > 512:     # defensive bound; entries free up as they arrive
-            for old in list(CANCELED)[:64]:
-                CANCELED.pop(old, None)
+    state = _state_or_default(state)
+    with state.canceled_lock:
+        state.canceled[req_id] = why
+        if len(state.canceled) > 512:   # defensive bound; entries free up as they arrive
+            for old in list(state.canceled)[:64]:
+                state.canceled.pop(old, None)
 
 
-def _is_canceled(req_id):
+def _is_canceled(req_id, state=None):
     if req_id is None or not _valid_req_id(req_id):
         return False
-    with CANCELED_LOCK:
-        return req_id in CANCELED
+    state = _state_or_default(state)
+    with state.canceled_lock:
+        return req_id in state.canceled
 
 
-def _forget_canceled(req_id):
+def _forget_canceled(req_id, state=None):
     """Drop a canceled id and report why it was canceled (None if unknown)."""
     if req_id is None or not _valid_req_id(req_id):
         return None
-    with CANCELED_LOCK:
-        return CANCELED.pop(req_id, None)
+    state = _state_or_default(state)
+    with state.canceled_lock:
+        return state.canceled.pop(req_id, None)
 
 
 def _message_weight(item):
@@ -800,7 +949,7 @@ def _message_weight(item):
     return total
 
 
-def _defer_message(msg):
+def _defer_message(msg, state=None):
     """Queue a request that arrived during a command, within hard bounds.
 
     A controller that queues large uploads while a long command runs could
@@ -808,32 +957,32 @@ def _defer_message(msg):
     MAX_MSG). Rejecting excess requests with an error is better than an OOM
     on a phone or a small server.
 
-    DEFERRED_BYTES is maintained incrementally: the old code re-walked every
+    deferred_bytes is maintained incrementally: the old code re-walked every
     queued message on each insert (O(n^2) over a burst of queued uploads).
     """
-    global DEFERRED_BYTES
-    if len(DEFERRED) >= MAX_DEFERRED:
+    state = _state_or_default(state)
+    if len(state.deferred) >= MAX_DEFERRED:
         return False
     weight = _message_weight(msg)
-    if DEFERRED_BYTES + weight > MAX_DEFERRED_BYTES:
+    if state.deferred_bytes + weight > MAX_DEFERRED_BYTES:
         return False
-    DEFERRED.append((weight, msg))
-    DEFERRED_BYTES += weight
+    state.deferred.append((weight, msg))
+    state.deferred_bytes += weight
     return True
 
 
-def _clear_deferred():
+def _clear_deferred(state=None):
     """Drop everything queued for a link that is gone (O(1), not O(n) pops)."""
-    global DEFERRED_BYTES
-    DEFERRED.clear()
-    DEFERRED_BYTES = 0
+    state = _state_or_default(state)
+    state.deferred.clear()
+    state.deferred_bytes = 0
 
 
-def _pop_deferred():
+def _pop_deferred(state=None):
     """Pop the oldest queued message and keep the running byte total exact."""
-    global DEFERRED_BYTES
-    weight, msg = DEFERRED.popleft()
-    DEFERRED_BYTES -= weight
+    state = _state_or_default(state)
+    weight, msg = state.deferred.popleft()
+    state.deferred_bytes -= weight
     return msg
 
 
@@ -1060,32 +1209,34 @@ def _scan_transfer_tree(path, top_name=None, cancel=None):
             'total_bytes': total_bytes, 'warnings': warnings}
 
 
-OUTGOING_TRANSFERS = {}
-OUTGOING_LOCK = threading.Lock()
+OUTGOING_TRANSFERS = _DEFAULT_STATE.outgoing
+OUTGOING_LOCK = _DEFAULT_STATE.outgoing_lock
 
 
 def _outgoing_key(req_id):
     return req_id if _valid_req_id(req_id) else None
 
 
-def _outgoing_cancel(req_id):
-    """Ask a running download worker to stop before its next chunk."""
+def _outgoing_cancel(req_id, state=None):
+    """Ask this link's running download worker to stop before its next chunk."""
     key = _outgoing_key(req_id)
     if key is None:
         return False
-    with OUTGOING_LOCK:
-        event = OUTGOING_TRANSFERS.get(key)
+    state = _state_or_default(state)
+    with state.outgoing_lock:
+        event = state.outgoing.get(key)
     if event is None:
         return False
     event.set()
     return True
 
 
-def _abort_outgoing_transfers():
-    """Signal every download worker; the socket may be gone already."""
-    with OUTGOING_LOCK:
-        events = list(OUTGOING_TRANSFERS.values())
-        OUTGOING_TRANSFERS.clear()
+def _abort_outgoing_transfers(state=None):
+    """Signal this link's download workers; its socket may be gone already."""
+    state = _state_or_default(state)
+    with state.outgoing_lock:
+        events = list(state.outgoing.values())
+        state.outgoing.clear()
     for event in events:
         event.set()
 
@@ -1094,12 +1245,13 @@ def _start_download_transfer(conn, req_id, real_path):
     """Run a streamed download off the read loop so cancel stays responsive."""
     key = _outgoing_key(req_id)
     cancel = threading.Event()
+    state = getattr(conn, 'state', None) or _DEFAULT_STATE
     if key is not None:
-        with OUTGOING_LOCK:
-            old = OUTGOING_TRANSFERS.get(key)
+        with state.outgoing_lock:
+            old = state.outgoing.get(key)
             if old is not None:
                 old.set()
-            OUTGOING_TRANSFERS[key] = cancel
+            state.outgoing[key] = cancel
 
     def worker():
         try:
@@ -1111,9 +1263,9 @@ def _start_download_transfer(conn, req_id, real_path):
             pass
         finally:
             if key is not None:
-                with OUTGOING_LOCK:
-                    if OUTGOING_TRANSFERS.get(key) is cancel:
-                        del OUTGOING_TRANSFERS[key]
+                with state.outgoing_lock:
+                    if state.outgoing.get(key) is cancel:
+                        del state.outgoing[key]
 
     threading.Thread(target=worker, name='download-transfer',
                      daemon=True).start()
@@ -1487,39 +1639,42 @@ class _IncomingTransfer(object):
                     '' if self.files_done == 1 else 's', self.received))
 
 
-INCOMING_TRANSFERS = {}
-INCOMING_LOCK = threading.Lock()
+INCOMING_TRANSFERS = _DEFAULT_STATE.incoming
+INCOMING_LOCK = _DEFAULT_STATE.incoming_lock
 
 
 def _incoming_key(req_id):
     return req_id if _valid_req_id(req_id) else None
 
 
-def _incoming_begin(msg, req_id, current_dir):
+def _incoming_begin(msg, req_id, current_dir, state=None):
     key = _incoming_key(req_id)
     if key is None:
         return
-    with INCOMING_LOCK:
-        old = INCOMING_TRANSFERS.pop(key, None)
+    state = _state_or_default(state)
+    with state.incoming_lock:
+        old = state.incoming.pop(key, None)
     if old is not None:
         old._discard_file()
-    INCOMING_TRANSFERS[key] = _IncomingTransfer(msg, current_dir)
+    state.incoming[key] = _IncomingTransfer(msg, current_dir)
 
 
-def _incoming_drop(req_id):
+def _incoming_drop(req_id, state=None):
     key = _incoming_key(req_id)
     if key is None:
         return None
-    with INCOMING_LOCK:
-        return INCOMING_TRANSFERS.pop(key, None)
+    state = _state_or_default(state)
+    with state.incoming_lock:
+        return state.incoming.pop(key, None)
 
 
-def _abort_incoming_transfers():
-    with INCOMING_LOCK:
-        states = list(INCOMING_TRANSFERS.values())
-        INCOMING_TRANSFERS.clear()
-    for state in states:
-        state._discard_file()
+def _abort_incoming_transfers(state=None):
+    state = _state_or_default(state)
+    with state.incoming_lock:
+        transfers = list(state.incoming.values())
+        state.incoming.clear()
+    for transfer in transfers:
+        transfer._discard_file()
 
 
 def _handle_transfer_message(conn, msg, req_id, current_dir):
@@ -1528,39 +1683,41 @@ def _handle_transfer_message(conn, msg, req_id, current_dir):
     Called both by the idle read loop and by run_command's control-message
     loop, so a long foreground command cannot make a background upload's
     chunks pile up in (or overflow) the deferred-request queue."""
+    link = getattr(conn, 'state', None) or _DEFAULT_STATE
     mtype = msg.get('type')
     if mtype == 'transfer_begin':
-        _incoming_begin(msg, req_id, current_dir)
+        _incoming_begin(msg, req_id, current_dir, state=link)
         return
     key = _incoming_key(req_id)
-    state = INCOMING_TRANSFERS.get(key) if key is not None else None
-    if state is None:
+    transfer = link.incoming.get(key) if key is not None else None
+    if transfer is None:
         return
     if mtype == 'transfer_entries':
-        state.add_entries(msg)
+        transfer.add_entries(msg)
     elif mtype == 'transfer_file_begin':
-        state.end_file()                # a previous file was truncated
-        state.start_file(msg)
+        transfer.end_file()             # a previous file was truncated
+        transfer.start_file(msg)
     elif mtype == 'transfer_chunk':
-        state.add_chunk(msg.get('data'))
+        transfer.add_chunk(msg.get('data'))
     elif mtype == 'transfer_file_end':
-        state.end_file(msg)
+        transfer.end_file(msg)
     elif mtype == 'transfer_abort':
-        state.abort(msg)
+        transfer.abort(msg)
     elif mtype == 'transfer_end':
-        state = _incoming_drop(req_id)
-        if state is not None:
-            rtype, text = state.finish()
+        transfer = _incoming_drop(req_id, state=link)
+        if transfer is not None:
+            rtype, text = transfer.finish()
             send_msg(conn, {'type': rtype, 'id': req_id, 'data': text})
 
 
-PREV_DIR = None                 # remembered so 'cd -' works like in a real shell
 
 
-def change_dir(command, current_dir):
+def change_dir(command, current_dir, state=None):
     """Intercept a plain 'cd' so the directory persists between commands.
-    Returns (new_dir, output_or_None), or None if it's not a plain cd."""
-    global PREV_DIR
+    Returns (new_dir, output_or_None), or None if it's not a plain cd.
+    ``prev_dir`` is per link: 'cd -' in one controller never jumps to the
+    directory another controller visited."""
+    state = _state_or_default(state)
     cmd = command.strip()
     low = cmd.lower()
     if low != 'cd' and not low.startswith('cd '):
@@ -1592,16 +1749,16 @@ def change_dir(command, current_dir):
 
     target = os.path.expandvars(os.path.expanduser(target))
     if target == '-':                        # 'cd -' -> the previous directory
-        if PREV_DIR and os.path.isdir(PREV_DIR):
-            new_dir = PREV_DIR
-            PREV_DIR = current_dir             # next 'cd -' swaps back
+        if state.prev_dir and os.path.isdir(state.prev_dir):
+            new_dir = state.prev_dir
+            state.prev_dir = current_dir       # next 'cd -' swaps back
             return new_dir, new_dir
         return current_dir, 'cd: OLDPWD not set'
 
     new_dir = target if os.path.isabs(target) else os.path.join(current_dir, target)
     new_dir = os.path.normpath(new_dir)
     if os.path.isdir(new_dir):
-        PREV_DIR = current_dir
+        state.prev_dir = current_dir
         return new_dir, None
     if os.path.exists(new_dir):
         return current_dir, "cd: {}: Not a directory".format(target)
@@ -3009,80 +3166,96 @@ def grab_screen(fast=False):
 # Per-frame credit.  The controller acknowledges each frame it has consumed;
 # the stream worker then captures the *next* frame only when credit is free.
 # Without this a slow tunnel buffers several seconds of old pictures.
-FRAME_ACK_LOCK = threading.Lock()
-FRAME_ACK_COND = threading.Condition(FRAME_ACK_LOCK)
-FRAME_ACK = {'active': False, 'id': None, 'sent': 0, 'acked': 0}
-LINK_FEATURES = {'frame_ack': False}
+# Every link has its own window, so a stalled viewer on one controller can
+# never freeze a share on another; these module names are the default-state
+# aliases kept for direct/unit calls.
+FRAME_ACK_LOCK = _DEFAULT_STATE.frame_ack_lock
+FRAME_ACK_COND = _DEFAULT_STATE.frame_ack_cond
+FRAME_ACK = _DEFAULT_STATE.frame_ack
+LINK_FEATURES = _DEFAULT_STATE.link_features
 
 
-def _set_link_features(ack):
+def _set_link_features(ack, state=None):
     """Remember what the controller negotiated in hello_ack."""
+    state = _state_or_default(state)
     enabled = bool(isinstance(ack, dict) and ack.get('frame_ack'))
-    LINK_FEATURES['frame_ack'] = enabled
+    state.link_features['frame_ack'] = enabled
 
 
-def _stream_ack_begin(req_id):
+def _stream_ack_begin(req_id, state=None, token=None):
     """Start credit tracking for one stream. True = frames are acknowledged."""
-    use_ack = bool(LINK_FEATURES.get('frame_ack')) and req_id is not None
-    with FRAME_ACK_COND:
-        FRAME_ACK.update(active=use_ack, id=req_id, sent=0, acked=0)
-        FRAME_ACK_COND.notify_all()
+    state = _state_or_default(state)
+    use_ack = bool(state.link_features.get('frame_ack')) and req_id is not None
+    with state.frame_ack_cond:
+        state.frame_ack.update(active=use_ack, id=req_id, sent=0, acked=0,
+                               token=token)
+        state.frame_ack_cond.notify_all()
     return use_ack
 
 
-def _stream_ack_end(req_id):
-    with FRAME_ACK_COND:
-        if FRAME_ACK.get('id') == req_id:
-            FRAME_ACK.update(active=False, sent=0, acked=0)
-            FRAME_ACK_COND.notify_all()
+def _stream_ack_end(req_id, state=None, token=None):
+    state = _state_or_default(state)
+    with state.frame_ack_cond:
+        if state.frame_ack.get('id') != req_id:
+            return
+        # A slow stream that was stopped but has not noticed yet must not
+        # clear the credit window of the *new* stream on a reconnected link,
+        # even when the controller reused the same request id.
+        if token is not None and state.frame_ack.get('token') is not token:
+            return
+        state.frame_ack.update(active=False, sent=0, acked=0, token=None)
+        state.frame_ack_cond.notify_all()
 
 
-def _note_frame_ack(msg):
+def _note_frame_ack(msg, state=None):
     """Consume one frame_ack from the controller (called by the reader loop)."""
+    state = _state_or_default(state)
     rid = msg.get('id')
     try:
         seq = int(msg.get('seq'))
     except (TypeError, ValueError):
         return
-    with FRAME_ACK_COND:
-        if not FRAME_ACK.get('active') or FRAME_ACK.get('id') != rid:
+    with state.frame_ack_cond:
+        if not state.frame_ack.get('active') or state.frame_ack.get('id') != rid:
             return                  # late ack from an older share
         # The controller counts frames itself.  Never let a malformed or stale
         # value grant more credit than frames actually sent.
-        seq = min(seq, FRAME_ACK['sent'])
-        if seq > FRAME_ACK['acked']:
-            FRAME_ACK['acked'] = seq
-            FRAME_ACK_COND.notify_all()
+        seq = min(seq, state.frame_ack['sent'])
+        if seq > state.frame_ack['acked']:
+            state.frame_ack['acked'] = seq
+            state.frame_ack_cond.notify_all()
 
 
-def _note_frame_sent():
-    with FRAME_ACK_COND:
-        FRAME_ACK['sent'] += 1
+def _note_frame_sent(state=None):
+    state = _state_or_default(state)
+    with state.frame_ack_cond:
+        state.frame_ack['sent'] += 1
 
 
-def _wait_frame_credit(stop_event):
+def _wait_frame_credit(stop_event, state=None):
     """Wait until another frame may be sent.
 
     Returns 'ok', 'stop' or 'timeout'.  A controller that advertised acks but
     stopped sending them (very old build, broken tunnel) must not freeze the
     share: after FRAME_ACK_STALL seconds the worker falls back to paced sending.
     """
+    state = _state_or_default(state)
     deadline = time.monotonic() + FRAME_ACK_STALL
     while True:
         if stop_event is not None and stop_event.is_set():
             return 'stop'
-        with FRAME_ACK_COND:
-            if not FRAME_ACK.get('active'):
+        with state.frame_ack_cond:
+            if not state.frame_ack.get('active'):
                 return 'timeout'
-            if FRAME_ACK['sent'] < FRAME_ACK['acked'] + FRAME_ACK_WINDOW:
+            if state.frame_ack['sent'] < state.frame_ack['acked'] + FRAME_ACK_WINDOW:
                 return 'ok'
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 # Stop expecting acks for the rest of this share; keep video
                 # flowing rather than showing a frozen screen.
-                FRAME_ACK['active'] = False
+                state.frame_ack['active'] = False
                 return 'timeout'
-            FRAME_ACK_COND.wait(min(0.1, remaining))
+            state.frame_ack_cond.wait(min(0.1, remaining))
 
 
 def _sleep_until(deadline, stop_event):
@@ -3107,12 +3280,13 @@ def _send_frame(conn, jpeg):
     """Write one JPEG frame ('\\x01' marks it as a frame, not JSON).
 
     The length prefix/marker and the JPEG go out as two bounded views under
-    SEND_LOCK, so no other sender can interleave and a large frame is not
-    copied just to prepend five bytes.  If the peer stops reading, the worker
-    shuts the whole socket down instead of letting the main loop append a JSON
-    reply to a half-written frame."""
+    this link's send lock, so no other sender can interleave and a large frame
+    is not copied just to prepend five bytes.  If the peer stops reading, the
+    worker shuts the whole socket down instead of letting the main loop append
+    a JSON reply to a half-written frame."""
     head = (len(jpeg) + 1).to_bytes(4, 'big') + b'\x01'
-    with SEND_LOCK:
+    lock = getattr(getattr(conn, 'state', None), 'send_lock', SEND_LOCK)
+    with lock:
         _send_chunked(conn, head)
         _send_chunked(conn, jpeg)
 
@@ -3189,7 +3363,11 @@ def stream_screen(conn, fps=None, stop_event=None, req_id=None, interval=None):
     # between the client and the browser with stale frames.
     target_interval = interval if interval else 1.0 / SCREEN_DEFAULT_FPS
     slow_threshold = max(0.12, target_interval * 0.8)
-    use_ack = _stream_ack_begin(req_id)
+    # Credit/ack tracking belongs to this controller link, not the process:
+    # two controllers may share screens at the same time.
+    link = getattr(conn, 'state', None)
+    ack_token = object()
+    use_ack = _stream_ack_begin(req_id, state=link, token=ack_token)
     try:
         while stop_event is None or not stop_event.is_set():
             # Monotonic time: _sleep_until/_wait_frame_credit use monotonic
@@ -3197,7 +3375,7 @@ def stream_screen(conn, fps=None, stop_event=None, req_id=None, interval=None):
             start = time.monotonic()
             credit_wait = 0.0
             if use_ack:
-                decision = _wait_frame_credit(stop_event)
+                decision = _wait_frame_credit(stop_event, state=link)
                 if decision == 'stop':
                     break
                 if decision == 'timeout':
@@ -3234,7 +3412,7 @@ def stream_screen(conn, fps=None, stop_event=None, req_id=None, interval=None):
                 # Count before writing: the controller can acknowledge the
                 # frame before this thread resumes, and an ack for an unseen
                 # sequence number must still be accepted.
-                _note_frame_sent()
+                _note_frame_sent(state=link)
             _send_frame(conn, buf.getvalue())             # OSError -> reconnect
             send_elapsed = time.monotonic() - send_start
             load = max(send_elapsed, credit_wait) if use_ack else send_elapsed
@@ -3262,7 +3440,7 @@ def stream_screen(conn, fps=None, stop_event=None, req_id=None, interval=None):
             if not _sleep_until(start + target_interval, stop_event):
                 break
     finally:
-        _stream_ack_end(req_id)
+        _stream_ack_end(req_id, state=link, token=ack_token)
 
     if not failed:
         note = ('[client] screenshot render stopped' if render_mode
@@ -3273,22 +3451,24 @@ def stream_screen(conn, fps=None, stop_event=None, req_id=None, interval=None):
             pass
 
 
-STREAM_LOCK = threading.Lock()
-STREAM = {'thread': None, 'stop': None, 'id': None}
+STREAM_LOCK = _DEFAULT_STATE.stream_lock
+STREAM = _DEFAULT_STATE.stream
 
 
-def stream_running():
-    with STREAM_LOCK:
-        thread = STREAM['thread']
+def stream_running(state=None):
+    state = _state_or_default(state)
+    with state.stream_lock:
+        thread = state.stream['thread']
         return thread is not None and thread.is_alive()
 
 
-def stop_stream(wait=1.5):
-    """Ask a running screen share to finish (it sends the closing message).
-    Returns False when nothing was streaming."""
-    with STREAM_LOCK:
-        stop_event = STREAM['stop']
-        thread = STREAM['thread']
+def stop_stream(wait=1.5, state=None):
+    """Ask this link's running screen share to finish (it sends the closing
+    message).  Returns False when nothing was streaming."""
+    state = _state_or_default(state)
+    with state.stream_lock:
+        stop_event = state.stream['stop']
+        thread = state.stream['thread']
     if stop_event is None:
         return False
     stop_event.set()
@@ -3300,6 +3480,7 @@ def stop_stream(wait=1.5):
 
 def _stream_worker(conn, fps, stop_event, req_id, interval=None):
     """Thread body for one screen share or one screenshot-render stream."""
+    state = getattr(conn, 'state', None) or _DEFAULT_STATE
     try:
         stream_screen(conn, fps, stop_event, req_id, interval=interval)
     except Exception as e:
@@ -3312,11 +3493,11 @@ def _stream_worker(conn, fps, stop_event, req_id, interval=None):
         except OSError:
             pass
     finally:
-        with STREAM_LOCK:
-            if STREAM['thread'] is threading.current_thread():
-                STREAM['thread'] = None
-                STREAM['stop'] = None
-                STREAM['id'] = None
+        with state.stream_lock:
+            if state.stream['thread'] is threading.current_thread():
+                state.stream['thread'] = None
+                state.stream['stop'] = None
+                state.stream['id'] = None
 
 
 def take_screenshot(conn, req_id=None):
@@ -3344,25 +3525,26 @@ def take_screenshot(conn, req_id=None):
 
 SHELL_CONNECT_TIMEOUT = 25      # public tunnels may need a slower second connection
 SHELL_HANDSHAKE_TIMEOUT = 20    # seconds to wait for the terminal-size handshake
-SHELL_BUSY = threading.Lock()   # one interactive shell at a time
-SHELL_SOCK = [None]             # current shell socket, so reconnect/exit can stop it
-SHELL_THREAD = [None]           # its worker thread
-SHELL_CANCEL = threading.Event()  # stop_shell() also cancels a connect in progress
-SHELL_LOCK = threading.Lock()
+SHELL_BUSY = _DEFAULT_STATE.shell_busy    # one interactive shell per link
+SHELL_SOCK = _DEFAULT_STATE.shell_sock    # current shell socket, so reconnect/exit can stop it
+SHELL_THREAD = _DEFAULT_STATE.shell_thread  # its worker thread
+SHELL_CANCEL = _DEFAULT_STATE.shell_cancel  # stop_shell() also cancels a connect
+SHELL_LOCK = _DEFAULT_STATE.shell_lock
 
 
-def stop_shell(wait=1.0):
-    """Stop an interactive shell that belonged to a gone controller.
+def stop_shell(wait=1.0, state=None):
+    """Stop this link's interactive shell.
 
-    Without this, the old shell could keep SHELL_BUSY forever and the next
+    Without this, the old shell could keep its busy lock forever and the next
     'shell' request after a reconnect was refused as 'already running'. The
     cancellation event also covers the connect/handshake window, before
-    SHELL_SOCK has been assigned."""
-    with SHELL_LOCK:
-        sock, thread = SHELL_SOCK[0], SHELL_THREAD[0]
+    shell_sock has been assigned."""
+    state = _state_or_default(state)
+    with state.shell_lock:
+        sock, thread = state.shell_sock[0], state.shell_thread[0]
         active = sock is not None or thread is not None
         if active:
-            SHELL_CANCEL.set()
+            state.shell_cancel.set()
     if not active:
         return False
     if sock is not None:
@@ -3391,30 +3573,31 @@ def _recv_exact(sock, n):
     return buf
 
 
-def _connect_shell(host, port, scheme='auto', token=None):
+def _connect_shell(host, port, scheme='auto', token=None, state=None):
     """Connect to the same public endpoint as the control link.
 
     Raw TCP/TLS uses a second CMON2 handshake; HTTP/HTTPS/WebSocket uses
     /shell.  The shell token from the control message authenticates the
     channel even when a tunnel makes every connection look like 127.0.0.1.
     """
+    state = _state_or_default(state)
     deadline = time.time() + SHELL_CONNECT_TIMEOUT
     last_error = None
     while True:
-        if SHELL_CANCEL.is_set():
+        if state.shell_cancel.is_set():
             raise OSError('shell cancelled')
         try:
             sock, _family, _variant = _open_controller_connection(
-                host, port, scheme, role='shell', token=token)
+                host, port, scheme, role='shell', token=token, state=state)
         except Exception as e:
             last_error = e
-            if SHELL_CANCEL.is_set():
+            if state.shell_cancel.is_set():
                 raise OSError('shell cancelled')
             if time.time() >= deadline:
                 raise OSError('could not open the shell channel: {}'.format(last_error))
             time.sleep(0.25)
             continue
-        if SHELL_CANCEL.is_set():
+        if state.shell_cancel.is_set():
             try:
                 sock.close()
             except OSError:
@@ -4911,32 +5094,34 @@ def _shell_windows_pipes(sock):
         except Exception:
             pass
 
-def _interactive_shell_thread(host, port, scheme='auto', token=None):
+def _interactive_shell_thread(host, port, scheme='auto', token=None,
+                              state=None):
     """Background worker: run one interactive shell session for the controller."""
+    state = _state_or_default(state)
     sock = None
     try:
-        if SHELL_CANCEL.is_set():
+        if state.shell_cancel.is_set():
             return
         try:
-            sock = _connect_shell(host, port, scheme, token)
+            sock = _connect_shell(host, port, scheme, token, state=state)
         except OSError as e:
-            if not SHELL_CANCEL.is_set():
+            if not state.shell_cancel.is_set():
                 print('[!] shell: could not reach the controller shell channel: {}'.format(e))
             return
-        with SHELL_LOCK:
-            if SHELL_CANCEL.is_set():
+        with state.shell_lock:
+            if state.shell_cancel.is_set():
                 return
-            SHELL_SOCK[0] = sock
+            state.shell_sock[0] = sock
 
         try:                            # terminal-size handshake (rows, cols)
             sock.settimeout(SHELL_HANDSHAKE_TIMEOUT)
             rows, cols = struct.unpack('!HH', _recv_exact(sock, 4))
             sock.settimeout(None)
         except Exception as e:
-            if not SHELL_CANCEL.is_set():
+            if not state.shell_cancel.is_set():
                 print('[!] shell: handshake failed: {}'.format(e))
             return
-        if SHELL_CANCEL.is_set():
+        if state.shell_cancel.is_set():
             return
         if rows <= 0 or cols <= 0:
             rows, cols = 24, 80
@@ -4955,37 +5140,38 @@ def _interactive_shell_thread(host, port, scheme='auto', token=None):
                 sock.close()
             except OSError:
                 pass
-        with SHELL_LOCK:
-            if SHELL_SOCK[0] is sock:
-                SHELL_SOCK[0] = None
-            if SHELL_THREAD[0] is threading.current_thread():
-                SHELL_THREAD[0] = None
-        SHELL_BUSY.release()
+        with state.shell_lock:
+            if state.shell_sock[0] is sock:
+                state.shell_sock[0] = None
+            if state.shell_thread[0] is threading.current_thread():
+                state.shell_thread[0] = None
+        state.shell_busy.release()
 
 
 def start_interactive_shell(control_socket, host, port, scheme='auto',
                             token=None, req_id=None):
     """Handle a 'shell' request from the controller: one interactive shell,
     in the background, so the main command connection keeps working."""
-    if not SHELL_BUSY.acquire(blocking=False):
+    state = getattr(control_socket, 'state', None) or _DEFAULT_STATE
+    if not state.shell_busy.acquire(blocking=False):
         send_msg(control_socket, {'type': 'error', 'id': req_id,
                                   'data': 'an interactive shell is already running'})
         return
     try:
-        with SHELL_LOCK:
+        with state.shell_lock:
             # A new shell request is a fresh session; clear a cancel left by
             # the previous control link before the worker can see it.
-            SHELL_CANCEL.clear()
+            state.shell_cancel.clear()
             thread = threading.Thread(
                 target=_interactive_shell_thread,
-                args=(host, port, scheme, token),
+                args=(host, port, scheme, token, state),
                 name='interactive-shell', daemon=True)
-            SHELL_THREAD[0] = thread
+            state.shell_thread[0] = thread
         thread.start()
     except Exception as e:
-        with SHELL_LOCK:
-            SHELL_THREAD[0] = None
-        SHELL_BUSY.release()
+        with state.shell_lock:
+            state.shell_thread[0] = None
+        state.shell_busy.release()
         send_msg(control_socket, {'type': 'error', 'id': req_id, 'data': 'shell: {}'.format(e)})
 
 
@@ -5156,7 +5342,7 @@ def run_command(conn, command, current_dir, req_id=None, job=None):
     own_job = job is None
     if own_job:
         job = _new_job(req_id)
-        _register_job(job)
+        _register_job(job, state=getattr(conn, 'state', None))
     if os.name == 'nt':
         kwargs = {'creationflags': (subprocess.CREATE_NEW_PROCESS_GROUP
                                     | CREATE_NO_WINDOW)}
@@ -8110,7 +8296,7 @@ def _start_job(conn, req_id, target, args, name, persist=False):
     Ctrl+Z / 'stop' (the id-based cancel) for this request stops it."""
     job = _new_job(req_id)
     job['persist'] = bool(persist)
-    if not _register_job(job):
+    if not _register_job(job, state=getattr(conn, 'state', None)):
         try:
             send_msg(conn, {'type': 'error', 'id': req_id,
                             'data': 'client busy: too many background operations'})
@@ -8272,8 +8458,17 @@ def setup_linux(ip, port, silent, log_file):
     # Quote per word: a script path with spaces must not be split by systemd.
     # command=True also escapes '$' (ExecStart expands env vars) and '%'
     # (systemd specifiers) so any legal directory name survives.
-    exec_cmd = ' '.join(_systemd_quote(part, command=True)
-                        for part in (python, SCRIPT_PATH, ip, port))
+    exec_cmd = ' '.join(
+        _systemd_quote(part, command=True)
+        for part in ([python, SCRIPT_PATH] +
+                     ([str(ip), str(port)] if str(ip or '').strip() else [])))
+    # No-target mode reads the saved list at boot.  Pin the exact file: a
+    # system service may not export HOME, and an explicit CMON_SERVERS also
+    # survives a launcher that changes the working directory.
+    extra_env = ''
+    if not str(ip or '').strip():
+        extra_env = 'Environment=CMON_SERVERS={}\n'.format(
+            _systemd_env_value(_server_config_path()))
     service_name = 'autorun-{}.service'.format(AUTORUN_NAME)
 
     # Prefer a user service: it starts with the desktop session, so screen
@@ -8295,7 +8490,7 @@ def setup_linux(ip, port, silent, log_file):
         try:
             with open(svc_path, 'w') as f:
                 f.write(_service_body(exec_cmd, silent, log_file, after, wanted, '',
-                                     _systemd_user_environment()))
+                                     _systemd_user_environment() + extra_env))
         except OSError as e:
             print('[-] Cannot write service: {}'.format(e))
             return False
@@ -8330,7 +8525,8 @@ def setup_linux(ip, port, silent, log_file):
     try:
         with open(svc_path, 'w') as f:
             f.write(_service_body(exec_cmd, silent, log_file,
-                                  'network.target', 'multi-user.target', user_line))
+                                  'network.target', 'multi-user.target', user_line,
+                                  extra_env))
     except OSError as e:
         print('[-] Cannot write service: {}'.format(e))
         return False
@@ -8401,9 +8597,12 @@ def _macos_plist_bytes(ip, port, log_file):
     import plistlib
     python = sys.executable or shutil.which('python3') or '/usr/bin/python3'
     log_path = os.path.abspath(log_file) if log_file else os.devnull
+    argv = [python, SCRIPT_PATH]
+    if str(ip or '').strip():
+        argv += [str(ip), str(port)]
     data = {
         'Label': _macos_label(),
-        'ProgramArguments': [python, SCRIPT_PATH, str(ip), str(port)],
+        'ProgramArguments': argv,
         'RunAtLoad': True,
         # Restart crashes, but not a clean exit requested from the controller.
         'KeepAlive': {'SuccessfulExit': False},
@@ -8412,6 +8611,11 @@ def _macos_plist_bytes(ip, port, log_file):
         'StandardOutPath': log_path,
         'StandardErrorPath': log_path,
     }
+    if not str(ip or '').strip():
+        # No target: start every saved server.  Pin the file so the
+        # LaunchAgent does not depend on HOME being present at load time.
+        data['EnvironmentVariables'] = {
+            'CMON_SERVERS': _server_config_path()}
     return plistlib.dumps(data)
 
 
@@ -8473,20 +8677,28 @@ def _android_boot_script(ip, port, log_file):
     shell = os.path.join(prefix, 'bin', 'sh')
     log_path = (os.path.abspath(log_file) if log_file else
                 os.path.expanduser('~/.termux/{}-client.log'.format(AUTORUN_NAME)))
+    target = ''
+    if str(ip or '').strip():
+        target = ' {} {}'.format(shlex.quote(str(ip)), int(port))
+    env_prefix = ''
+    if not str(ip or '').strip():
+        # Termux:Boot starts with a minimal environment; pin the saved list.
+        env_prefix = 'export CMON_SERVERS={}\n'.format(
+            shlex.quote(_server_config_path()))
     return (
         '#!{shell}\n'
         '# Generated by client.py --persist (Termux:Boot).\n'
         'cd {dir} || cd "$HOME"\n'
         '{wake} >/dev/null 2>&1 || true\n'
-        'exec {python} {script} {ip} {port} >> {log} 2>&1\n'
+        '{env}exec {python} {script}{target} >> {log} 2>&1\n'
     ).format(shell=shell,
              dir=shlex.quote(os.path.dirname(SCRIPT_PATH)),
              # Termux:Boot runs before anything holds a wake lock; this also
              # survives a reboot without the shell being opened first.
              wake=shlex.quote(os.path.join(prefix, 'bin', 'termux-wake-lock')),
+             env=env_prefix,
              python=shlex.quote(python), script=shlex.quote(SCRIPT_PATH),
-             ip=shlex.quote(str(ip)), port=int(port),
-             log=shlex.quote(log_path))
+             target=target, log=shlex.quote(log_path))
 
 
 def setup_android(ip, port, silent, log_file):
@@ -8571,7 +8783,7 @@ def _windows_command(ip, port, silent, log_file=None):
     Silent mode always uses the VBS launcher: it hides the window, sets the
     working directory, and can redirect output. Visible mode uses Python
     directly, wrapping in cmd.exe only when a log file was requested."""
-    args = '{} {}'.format(ip, port)
+    args = ('{} {}'.format(ip, port) if str(ip or '').strip() else '')
     workdir = os.path.dirname(SCRIPT_PATH) or os.getcwd()
     if silent:
         py = (_pythonw_path() or sys.executable
@@ -8686,7 +8898,11 @@ def install_autostart(ip, port, silent=True, log_file=None):
     with contextlib.redirect_stdout(buf):
         print('[*] OS: {}'.format(get_os_info()))
         print('[*] Mode: {}'.format('silent (no window)' if silent else 'visible'))
-        print('[*] Program: {} {} {}'.format(SCRIPT_PATH, ip, port))
+        if str(ip or '').strip():
+            print('[*] Program: {} {} {}'.format(SCRIPT_PATH, ip, port))
+        else:
+            print('[*] Program: {} (every server in the saved list)'.format(SCRIPT_PATH))
+            print('[*] Server list: {}'.format(_server_config_path()))
         os_type = platform.system().lower()
         try:
             if is_android():
@@ -8981,7 +9197,7 @@ def parse_args(argv):
         sys.stderr.write('[!] Bad controller address {!r}: {}; using {}:{}.\n'.format(
             ip, e, DEFAULT_IP, DEFAULT_PORT))
         host, port, scheme = _parse_address(DEFAULT_IP)
-    return host, port, scheme, persist, remove, visible, log_file
+    return host, port, scheme, persist, remove, visible, log_file, bool(positional)
 
 
 def _loopback_target(address):
@@ -10983,7 +11199,7 @@ def _cached_transport(key):
     return None
 
 
-def _recv_hello_ack(sock, timeout=TUNNEL_PROBE_TIMEOUT):
+def _recv_hello_ack(sock, timeout=TUNNEL_PROBE_TIMEOUT, instance=None):
     """Send the application hello and wait for the controller's end-to-end ack.
 
     The ack is deliberately sent only after the controller has read our hello.
@@ -10996,7 +11212,7 @@ def _recv_hello_ack(sock, timeout=TUNNEL_PROBE_TIMEOUT):
         pass
     try:
         send_msg(sock, {'type': 'hello', 'env': environment_report(),
-                        'instance': INSTANCE_ID,
+                        'instance': instance or INSTANCE_ID,
                         # Ask the controller for one ack per consumed frame.
                         # Older controllers ignore both fields harmlessly.
                         'frame_ack': True})
@@ -11019,13 +11235,16 @@ def _recv_hello_ack(sock, timeout=TUNNEL_PROBE_TIMEOUT):
 
 
 def _open_controller_connection(host, port, scheme='auto', role='control',
-                                token=None):
+                                token=None, state=None):
     """Open an automatic transport and complete the application handshake.
 
     role='control' sends hello/wait-ack so a buffering proxy is detected before
     the main loop trusts the link.  role='shell' authenticates with the token
     issued on the control link; it has its own terminal-size handshake later.
+    ``state`` is the link this connection belongs to; per-link features and
+    instance ids keep two controllers (or a reconnect) from interfering.
     """
+    link = _state_or_default(state)
     key = _cache_key(host, port, scheme)
     candidates = _transport_candidates(host, port, scheme)
     cached = _cached_transport(key)
@@ -11036,7 +11255,7 @@ def _open_controller_connection(host, port, scheme='auto', role='control',
         # Never trust features from a dead control link.  A shell connection
         # must not clear them: a screenshare on the control link may still be
         # running, and future shares need the negotiated frame_ack.
-        _set_link_features(None)
+        _set_link_features(None, state=link)
     for family in candidates:
         # Within one HTTP(S) family, try WebSocket first (best through
         # tunnels), then the streaming POST, then the half-duplex fallback,
@@ -11098,8 +11317,8 @@ def _open_controller_connection(host, port, scheme='auto', role='control',
             try:
                 sock = factory()
                 if role == 'control':
-                    ack = _recv_hello_ack(sock)
-                    _set_link_features(ack)
+                    ack = _recv_hello_ack(sock, instance=link.instance_id)
+                    _set_link_features(ack, state=link)
                 _remember_transport(key, variant)
                 return sock, family, variant
             except Exception as e:
@@ -11141,6 +11360,894 @@ def _raw_handshake(sock, role, token=None):
     return sock
 
 
+# ---------------------------------------------------------------------------
+# Multiple controllers (multiple_server.txt)
+#
+# One client process keeps a full, independent link to every configured
+# server.  Each link owns a LinkState; the helpers above take an optional
+# state so the same code serves one controller or five without sharing locks,
+# request ids, cd, cancels or transfers.
+# ---------------------------------------------------------------------------
+
+SERVER_SCHEMES = ('auto', 'http', 'https', 'tcp', 'tls')
+ACTIVE_MANAGER = None
+
+
+class ClientLink:
+    """A control socket plus the LinkState that owns it.
+
+    Feature code still takes one ``conn`` argument.  Delegating every socket
+    operation to the real object keeps select()/recv/send, TLS and the HTTP
+    tunnel classes working unchanged, while ``conn.state`` gives shared
+    helpers the right per-controller locks and maps.
+    """
+    __slots__ = ('_sock', 'state')
+
+    def __init__(self, sock, state):
+        object.__setattr__(self, '_sock', sock)
+        object.__setattr__(self, 'state', state)
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+
+def _server_config_path():
+    """Where the persistent server list lives (cross-platform)."""
+    override = (os.environ.get('CMON_SERVERS') or '').strip()
+    if override:
+        return os.path.abspath(os.path.expanduser(override))
+    if os.name == 'nt':
+        base = (os.environ.get('APPDATA') or '').strip()
+        if not base:
+            base = os.path.join(os.path.expanduser('~'), 'AppData', 'Roaming')
+        return os.path.join(base, 'cmon', 'servers.json')
+    base = (os.environ.get('XDG_CONFIG_HOME') or '').strip()
+    if not base:
+        base = os.path.join(os.path.expanduser('~'), '.config')
+    return os.path.join(base, 'cmon', 'servers.json')
+
+
+def _validate_server_host(host):
+    if not host:
+        raise ValueError('server address is empty')
+    if len(host) > 255:
+        raise ValueError('server address is too long')
+    if any(ch in host for ch in ' \t\r\n/\\@?#') or '\x00' in host:
+        raise ValueError('invalid server address')
+    canonical = _normalize_server_host(host)
+    # A DNS name cannot start or end with a hyphen, and '.', '..' or '[]'
+    # collapse to an empty identity that would break the duplicate/self
+    # checks (and would be happily added under the empty key).
+    if (not canonical or canonical.startswith('-')
+            or canonical.endswith('-')):
+        raise ValueError('invalid server address')
+    return host
+
+
+def _make_server_entry(scheme, host, port=None, require_port=False):
+    """Normalize one server_add/config entry.
+
+    Accepts the scheme separately (the normal command) or a pasted URL in
+    ``host``.  The host is the identity used for duplicate/self checks; the
+    scheme and port are connection details only.
+    """
+    scheme = str(scheme or 'auto').strip().lower()
+    while scheme.startswith('-'):
+        scheme = scheme[1:]
+    scheme = {'ws': 'http', 'wss': 'https'}.get(scheme, scheme)
+    if scheme not in SERVER_SCHEMES:
+        raise ValueError('unknown server scheme {!r}'.format(scheme))
+
+    raw = str(host or '').strip()
+    if not raw:
+        raise ValueError('server address is empty')
+    if '://' in raw:
+        raw_scheme = raw.split('://', 1)[0].strip().lower()
+        if scheme != 'auto' and raw_scheme != scheme:
+            raise ValueError('address scheme {} does not match --{}'.format(
+                raw_scheme, scheme))
+        parsed_host, parsed_port, parsed_scheme = _parse_address(raw, port)
+        if scheme == 'auto':
+            scheme = parsed_scheme
+    elif scheme == 'auto':
+        parsed_host, parsed_port, parsed_scheme = _parse_address(raw, port)
+        scheme = parsed_scheme
+    else:
+        # _parse_address knows tcp/tls/http/https and applies the right
+        # default port when the address has none.
+        parsed_host, parsed_port, _parsed_scheme = _parse_address(
+            '{}://{}'.format(scheme, raw), port)
+
+    if require_port and scheme in ('tcp', 'tls') and port is None:
+        tail = raw.rsplit(']', 1)[-1] if raw.startswith('[') else raw
+        if ':' not in tail:
+            raise ValueError('a port is required for {}'.format(scheme))
+
+    try:
+        parsed_port = int(parsed_port)
+    except (TypeError, ValueError):
+        raise ValueError('invalid server port')
+    if not 1 <= parsed_port <= 65535:
+        raise ValueError('invalid server port')
+    _validate_server_host(parsed_host)
+    return {'scheme': scheme, 'host': parsed_host, 'port': parsed_port}
+
+
+def _server_display(entry):
+    scheme = str((entry or {}).get('scheme') or 'auto').lower()
+    host = str((entry or {}).get('host') or '')
+    try:
+        port = int((entry or {}).get('port') or 0)
+    except (TypeError, ValueError):
+        port = 0
+    hostpart = ('[{}]'.format(host)
+                if ':' in host and not host.startswith('[') else host)
+    if scheme in ('http', 'https') and port == _default_port_for_scheme(scheme):
+        return '{}://{}'.format(scheme, hostpart)
+    if scheme in ('http', 'https', 'tcp', 'tls'):
+        return '{}://{}:{}'.format(scheme, hostpart, port)
+    return '{}:{}'.format(hostpart, port)
+
+
+def _default_servers():
+    """DEFAULT_IP1..5, skipping empty/invalid placeholders, max five."""
+    entries = []
+    seen = set()
+    for raw in (DEFAULT_IP1, DEFAULT_IP2, DEFAULT_IP3, DEFAULT_IP4, DEFAULT_IP5):
+        raw = (raw or '').strip()
+        if not raw:
+            continue
+        try:
+            entry = _make_server_entry('auto', raw)
+        except (ValueError, OSError):
+            continue
+        key = _server_key(entry)
+        if key and key not in seen:
+            seen.add(key)
+            entries.append(entry)
+        if len(entries) >= MAX_SERVERS:
+            break
+    if not entries:
+        try:
+            entries.append(_make_server_entry('auto', DEFAULT_IP))
+        except (ValueError, OSError):
+            pass
+    return entries
+
+
+def _load_servers(path=None):
+    """Return the saved list, [] for an empty list, or None if unusable."""
+    path = path or _server_config_path()
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return None
+    raw = data.get('servers') if isinstance(data, dict) else data
+    if not isinstance(raw, list):
+        return None
+    entries = []
+    seen = set()
+    for item in raw:
+        try:
+            if isinstance(item, str):
+                entry = _make_server_entry('auto', item)
+            elif isinstance(item, dict):
+                entry = _make_server_entry(
+                    item.get('scheme') or item.get('transport') or 'auto',
+                    item.get('host') or item.get('ip') or item.get('address'),
+                    item.get('port'))
+            else:
+                continue
+        except (ValueError, OSError):
+            continue
+        key = _server_key(entry)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        entries.append(entry)
+        if len(entries) >= MAX_SERVERS:
+            break
+    return entries
+
+
+def _save_servers(entries, path=None):
+    """Atomically save the list.  Returns (ok, error_text)."""
+    path = path or _server_config_path()
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        payload = json.dumps({'version': 1,
+                              'servers': [dict(entry) for entry in entries]},
+                             indent=2) + '\n'
+        fd, tmp = tempfile.mkstemp(prefix='.servers-', suffix='.json',
+                                   dir=parent)
+        try:
+            with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            if os.name != 'nt':
+                try:
+                    os.chmod(tmp, 0o600)
+                except OSError:
+                    pass
+            os.replace(tmp, path)
+        except Exception:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        return True, ''
+    except Exception as e:
+        return False, str(e)
+
+
+class ServerManager:
+    """Owns the server list, the config file and one link thread per server."""
+
+    def __init__(self, entries, persistent=False, config_path=None):
+        self.lock = threading.RLock()
+        self.states = {}
+        self.stop = threading.Event()
+        self.persistent = bool(persistent)
+        self.config_path = config_path or _server_config_path()
+        self._config_stamp = self._stat_stamp() if self.persistent else None
+        for entry in entries:
+            if len(self.states) >= MAX_SERVERS:
+                break
+            key = _server_key(entry)
+            if key and key not in self.states:
+                self.states[key] = LinkState(entry)
+        if not self.states:
+            for entry in _default_servers():
+                key = _server_key(entry)
+                if key and key not in self.states:
+                    self.states[key] = LinkState(entry)
+
+    def _stat_stamp(self):
+        try:
+            st = os.stat(self.config_path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def _entries_locked(self):
+        return [state.entry for state in self.states.values()]
+
+    def start(self):
+        with self.lock:
+            for state in list(self.states.values()):
+                self._start_locked(state)
+
+    def _start_locked(self, state):
+        if state.thread is not None and state.thread.is_alive():
+            return
+        state.stop_event.clear()
+        state.exited.clear()
+        thread = threading.Thread(
+            target=_serve_connection, args=(state,),
+            name='link-{}'.format(state.entry.get('host') or '?'),
+            daemon=True)
+        state.thread = thread
+        thread.start()
+
+    def _save_locked(self):
+        if not self.persistent:
+            return True, ''
+        ok, err = _save_servers(self._entries_locked(), self.config_path)
+        if ok:
+            self._config_stamp = self._stat_stamp()
+        return ok, err
+
+    def add_server(self, scheme, host, port, requester):
+        try:
+            entry = _make_server_entry(scheme, host, port, require_port=True)
+        except (ValueError, OSError) as e:
+            return False, '[!] {}'.format(e)
+        key = _server_key(entry)
+        with self.lock:
+            if any(_server_key(state.entry) == key
+                   for state in self.states.values()):
+                return False, '[!] this ip address is already in the list'
+            if len(self.states) >= MAX_SERVERS:
+                return False, '[!] all 5 ip address filled'
+            state = LinkState(entry)
+            self.states[key] = state
+            saved, err = self._save_locked()
+            self._start_locked(state)
+            note = '' if saved else ' (not saved: {})'.format(err)
+            return True, '[+] server added: {} ({}/{} filled){}'.format(
+                _server_display(entry), len(self.states), MAX_SERVERS, note)
+
+    def remove_server(self, host, requester):
+        raw_host = str(host or '').strip()
+        if not raw_host:
+            return False, '[!] server address is empty'
+        try:
+            parsed_host, _port, _scheme = _parse_address(raw_host)
+            req_key = _normalize_server_host(parsed_host)
+        except (ValueError, OSError):
+            req_key = _normalize_server_host(raw_host)
+        if not req_key:
+            return False, '[!] server address is empty'
+        with self.lock:
+            found_key = None
+            for key in self.states:
+                if key == req_key:
+                    found_key = key
+                    break
+            if found_key is None:
+                return False, '[!] this ip address is not in the list'
+            if len(self.states) <= 1:
+                return False, '[!] only 1 ip remain - it cannot be removed'
+            if requester is not None and found_key == requester.key:
+                return False, '[!] you cannot remove your own server ip'
+            state = self.states.pop(found_key)
+            saved, err = self._save_locked()
+            self._stop_locked(state)
+            note = '' if saved else ' (not saved: {})'.format(err)
+            return True, '[+] server removed: {} ({} filled){}'.format(
+                _server_display(state.entry), len(self.states), note)
+
+    def _stop_locked(self, state):
+        state.stop_event.set()
+        sock = state.sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def list_servers(self, requester=None):
+        with self.lock:
+            items = list(self.states.values())
+            lines = ['servers ({}/{}):'.format(len(items), MAX_SERVERS)]
+            for index, state in enumerate(items, 1):
+                marks = []
+                if requester is not None and state.key == requester.key:
+                    marks.append('this controller')
+                if (state.exited.is_set()
+                        or (state.thread is not None
+                            and state.thread.ident is not None
+                            and not state.thread.is_alive())):
+                    marks.append('stopped')
+                suffix = '  [{}]'.format(', '.join(marks)) if marks else ''
+                lines.append('  {}. {}{}'.format(
+                    index, _server_display(state.entry), suffix))
+            return '[+] ' + '\n'.join(lines)
+
+    def persist(self):
+        """Save this run's list and install a no-target autostart entry."""
+        with self.lock:
+            entries = self._entries_locked()
+            saved, err = _save_servers(entries, self.config_path)
+            if saved:
+                self._config_stamp = self._stat_stamp()
+            # A read-only home must not leave the autostart pointing at a
+            # config file that could not be written.  With one server the
+            # direct-target mode is an exact fallback.
+            fallback = (dict(entries[0])
+                        if (not saved and len(entries) == 1) else None)
+        if saved or fallback is None:
+            report = install_autostart('', '', silent=True)
+        else:
+            host = str(fallback.get('host') or '')
+            if ':' in host and not host.startswith('['):
+                host = '[{}]'.format(host)      # bare IPv6 in a CLI argument
+            report = install_autostart(host, fallback.get('port') or '',
+                                       silent=True)
+        if saved:
+            report += '\n[i] Server list: {}'.format(self.config_path)
+        elif fallback is not None:
+            report += ('\n[!] Could not save the server list: {}\n'
+                       '[i] Autostart uses the single server directly.'
+                       .format(err))
+        else:
+            report += ('\n[!] Could not save the server list: {}\n'
+                       '[!] Autostart falls back to the built-in defaults.'
+                       .format(err))
+        return report
+
+    def _reload_if_changed(self):
+        if not self.persistent:
+            return
+        # Hold the lock across stat + load + reconcile.  A concurrent add or
+        # remove saves and stamps under the same lock, so a reload can never
+        # resurrect a just-removed server from a snapshot taken before it.
+        with self.lock:
+            stamp = self._stat_stamp()
+            if stamp is None or stamp == self._config_stamp:
+                return
+            entries = _load_servers(self.config_path)
+            if not entries:
+                # An unreadable or intentionally empty file must not leave the
+                # client with nothing to connect to; keep the current list.
+                self._config_stamp = stamp
+                return
+            wanted = {}
+            for entry in entries:
+                key = _server_key(entry)
+                if key and key not in wanted:
+                    wanted[key] = entry
+            for key, old in list(self.states.items()):
+                if key not in wanted:
+                    del self.states[key]
+                    self._stop_locked(old)
+            for key, entry in wanted.items():
+                state = self.states.get(key)
+                if state is None:
+                    state = LinkState(entry)
+                    self.states[key] = state
+                    self._start_locked(state)
+                    continue
+                changed = _server_display(state.entry) != _server_display(entry)
+                dead = (state.thread is None
+                        or (state.thread.ident is not None
+                            and not state.thread.is_alive()))
+                if changed or (dead and not state.exited.is_set()):
+                    # Never reuse a LinkState whose old thread may still be
+                    # cleaning up: its finally block could close the new socket
+                    # or cancel the new link's jobs.  A fresh state is cheap.
+                    self._stop_locked(state)
+                    fresh = LinkState(entry)
+                    self.states[key] = fresh
+                    self._start_locked(fresh)
+            self._config_stamp = stamp
+
+    def shutdown(self):
+        with self.lock:
+            states = list(self.states.values())
+        for state in states:
+            state.stop_event.set()
+            sock = state.sock
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        for state in states:
+            thread = state.thread
+            if (thread is not None and thread.ident is not None
+                    and thread is not threading.current_thread()):
+                thread.join(1.5)
+
+    def wait(self):
+        """Run until every link thread has ended; then wait for upex apps."""
+        try:
+            while not self.stop.is_set():
+                with self.lock:
+                    alive = any(
+                        state.thread is not None and state.thread.is_alive()
+                        for state in self.states.values())
+                if not alive:
+                    break
+                self._reload_if_changed()
+                self.stop.wait(0.5)
+        finally:
+            self.shutdown()
+        _wait_persistent_jobs()
+
+
+def _cleanup_link(state, sock):
+    """Retire one link without touching any other controller's work."""
+    for action in (
+            lambda: _cancel_all_jobs('controller disconnected',
+                                     include_persistent=False, state=state),
+            lambda: stop_stream(wait=0.5, state=state),
+            lambda: stop_shell(state=state),
+            lambda: _abort_outgoing_transfers(state=state),
+            lambda: _abort_incoming_transfers(state=state)):
+        try:
+            action()
+        except Exception:
+            pass
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)     # wakes a parked send/recv
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+    if state.sock is sock:
+        state.sock = None
+
+
+def _serve_connection(state):
+    """Connect, serve and reconnect one controller until stopped or exited."""
+    entry = state.entry
+    display = _server_display(entry)
+    failures = 0
+    while not state.stop_event.is_set() and not state.exited.is_set():
+        sock = None
+        # Keep trying until the controller is up, so the start order does not
+        # matter.  Only stop/remove or a controller 'exit' ends this link.
+        while not state.stop_event.is_set():
+            try:
+                raw, _family, transport_label = _open_controller_connection(
+                    entry.get('host'), int(entry.get('port') or 0),
+                    entry.get('scheme') or 'auto', state=state)
+                sock = ClientLink(raw, state)
+                sock.settimeout(None)
+                state.transport = transport_label
+                failures = 0
+                break
+            except Exception as e:
+                failures += 1
+                if failures == 1 or failures % 10 == 0:
+                    print("[!] {} not reachable - {}; retrying every {}s...".format(
+                        display, _connect_error_hint(e), RETRY_DELAY))
+                if state.stop_event.wait(RETRY_DELAY):
+                    return
+        if sock is None:
+            return
+        # Publish the socket BEFORE the stop check: a concurrent server_remove
+        # or shutdown either sees this socket and closes it, or sets stop_event
+        # first and this check catches it.  Without this ordering the removal
+        # could read state.sock as None and leave this link running.
+        state.sock = sock
+        if state.stop_event.is_set():
+            try:
+                sock.close()
+            except OSError:
+                pass
+            if state.sock is sock:
+                state.sock = None
+            return
+        state.ever_connected = True
+        print("[+] Connected to {} using {} (automatic transport)".format(
+            display, state.transport))
+        try:
+            _tune_socket(sock)  # fast reconnect when this controller dies
+        except OSError:
+            pass
+
+        stop = False
+        _clear_deferred(state=state)        # nothing left from a dead session
+        with state.canceled_lock:
+            state.canceled.clear()
+        try:
+            stop = _receive_loop(state, sock)
+        except OSError as e:
+            if not state.stop_event.is_set():
+                print("[!] {} connection error: {}. Reconnecting...".format(
+                    display, e))
+        except Exception as e:              # never let one bad message kill us
+            if not state.stop_event.is_set():
+                print("[!] {} unexpected error: {}. Reconnecting...".format(
+                    display, e))
+        finally:
+            _cleanup_link(state, sock)
+
+        if stop:
+            # 'exit session' ends this controller's link, not the others.
+            state.exited.set()
+            return
+        # A peer that accepts and immediately drops must not be hammered.
+        if state.stop_event.wait(RETRY_DELAY):
+            return
+
+
+def _receive_loop(state, sock):
+    """Serve one live controller.  Returns True when it requested 'exit'."""
+    while True:
+        if state.deferred:
+            # Requests read while a command was running - in order.
+            msg = _pop_deferred(state=state)
+        else:
+            msg = recv_msg(sock)
+        if msg is None:                     # controller closed the connection
+            print("[!] {} closed the connection. Reconnecting...".format(
+                _server_display(state.entry)))
+            return False
+
+        mtype = msg.get('type')
+        req_id = msg.get('id')
+        if req_id is not None and not _valid_req_id(req_id):
+            req_id = None           # hostile JSON cannot break cancel bookkeeping
+
+        if mtype == 'frame_ack':
+            # Screen-share credit.  Handled before deferral: a delayed ack
+            # would defeat the whole flow-control scheme.
+            _note_frame_ack(msg, state=state)
+            continue
+
+        # The controller stopped this request (Ctrl+Z / 'stop') before we got
+        # to it: answer and move on instead of running it.  Link management
+        # and transfer framing are never dropped this way.
+        if mtype not in ('exit', 'hello', 'cancel', 'cmd_kill',
+                         'screenshare_stop', 'transfer_begin',
+                         'transfer_entries', 'transfer_file_begin',
+                         'transfer_chunk', 'transfer_file_end',
+                         'transfer_abort', 'transfer_end',
+                         'server_add', 'server_remove', 'server_list',
+                         'persist', 'unpersist') \
+                and _is_canceled(req_id, state=state):
+            why = _forget_canceled(req_id, state=state) or 'Ctrl+Z'
+            if mtype == 'search':
+                send_msg(sock, {'type': 'search_done', 'id': req_id,
+                                'exit_code': 130})
+            else:
+                send_msg(sock, {'type': 'output', 'id': req_id,
+                                'data': '[client] canceled ({})'.format(why)})
+            continue
+
+        if mtype == 'exit':
+            stop_stream(wait=0.5, state=state)
+            # A running upex app is persistent: it keeps running even though
+            # this controller session is ending.  Other commands die with it.
+            _cancel_all_jobs('exit', include_persistent=False, state=state)
+            try:
+                send_msg(sock, {'type': 'output', 'id': req_id,
+                                'data': '[client] shutting down'})
+            except OSError:
+                pass
+            return True
+
+        if mtype == 'cmd':
+            command = msg.get('data', '')
+            if not isinstance(command, str):
+                send_msg(sock, {'type': 'error', 'id': req_id,
+                                'data': 'cmd: data must be text'})
+                continue
+            if not command.strip():
+                continue
+
+            cd_result = change_dir(command, state.current_dir, state=state)
+            if cd_result is not None:
+                state.current_dir, output = cd_result
+                send_msg(sock, {'type': 'output', 'id': req_id,
+                                'data': output if output is not None else '[no output]'})
+                continue
+
+            # Run in a worker so this receive loop stays free: this controller
+            # can background it (Ctrl+B) and send more work while it runs.
+            _start_job(sock, req_id, _cmd_job,
+                       (sock, command, state.current_dir, req_id), 'cmd')
+            continue
+
+        if mtype == 'search':
+            _start_job(sock, req_id, _search_job,
+                       (sock, msg, state.current_dir, req_id), 'search')
+            continue
+
+        if mtype == 'upex':
+            # persist=True: this app keeps running when its controller exits,
+            # the link drops, or the session is ended.  Only an explicit
+            # Ctrl+Z / 'stop' / 'cancel' stops it.
+            _start_job(sock, req_id, _upex_job,
+                       (sock, msg, state.current_dir, req_id),
+                       'upex', persist=True)
+            continue
+
+        if mtype in ('cmd_kill', 'cancel'):
+            why = msg.get('why') or 'Ctrl+Z'
+            job = None
+            if _valid_req_id(req_id):
+                with state.jobs_lock:
+                    job = state.jobs.get(req_id)
+            if job is not None:
+                # A cmd/upex/screenshot is running in a worker.
+                _cancel_job(job, why)
+            elif mtype == 'cmd_kill':
+                # Older controller without a request id: stop them all.
+                _cancel_all_jobs(why, state=state)
+            else:
+                # Not started yet: remember it so the loop skips it.
+                _mark_canceled(req_id, why, state=state)
+                key = _incoming_key(req_id)
+                transfer = state.incoming.get(key) if key is not None else None
+                if transfer is not None:
+                    # Keep consuming until transfer_end so the byte stream
+                    # stays aligned, but discard the open file.
+                    transfer.abort({'reason': why})
+                # A download runs in its own worker so this message can stop
+                # it before another chunk is sent.
+                _outgoing_cancel(req_id, state=state)
+            continue
+
+        if mtype == 'download':
+            _serve_download_request(sock, msg, req_id, state.current_dir)
+            continue
+
+        if mtype in ('transfer_begin', 'transfer_entries',
+                     'transfer_file_begin', 'transfer_chunk',
+                     'transfer_file_end', 'transfer_abort',
+                     'transfer_end'):
+            _handle_transfer_message(sock, msg, req_id, state.current_dir)
+            continue
+
+        if mtype == 'upload':
+            # Never trust the controller's path: a name such as
+            # '..\\..\\evil.dll' is traversal on Windows, and an absolute
+            # path would escape the current directory.
+            raw_name = str(msg.get('name') or 'uploaded.bin').replace('\\', '/')
+            name = os.path.basename(raw_name).replace('\x00', '_')
+            if name in ('', '.', '..'):
+                name = 'uploaded.bin'
+            if os.name == 'nt':
+                # Windows device names and alternate data streams are not
+                # ordinary files: CON/NUL open devices, and ':' selects an ADS.
+                stem = name.split('.', 1)[0].rstrip(' .').upper()
+                reserved = ({'CON', 'PRN', 'AUX', 'NUL'}
+                            | {'COM{}'.format(i) for i in range(1, 10)}
+                            | {'LPT{}'.format(i) for i in range(1, 10)})
+                if stem in reserved or ':' in name:
+                    name = '_' + name.replace(':', '_')
+                name = name.rstrip(' .') or 'uploaded.bin'
+            dest = os.path.join(state.current_dir, name)
+            try:
+                encoded = msg.get('data', '')
+                if not isinstance(encoded, str):
+                    raise ValueError('upload data is not text')
+                decoded_size = (len(encoded) * 3) // 4
+                if decoded_size > MAX_MSG:
+                    raise ValueError('legacy upload exceeds one protocol '
+                                     'message; use the streamed transfer')
+                data = base64.b64decode(encoded, validate=True)
+                if len(data) > MAX_MSG:
+                    raise ValueError('legacy upload exceeds one protocol '
+                                     'message; use the streamed transfer')
+                fd, tmp_path = tempfile.mkstemp(prefix='.upload-',
+                                                dir=state.current_dir)
+                try:
+                    with os.fdopen(fd, 'wb') as f:
+                        f.write(data)
+                    # os.replace is atomic and replaces a pre-existing symlink
+                    # instead of following it to another file.
+                    os.replace(tmp_path, dest)
+                except Exception:
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                    raise
+                send_msg(sock, {'type': 'output', 'id': req_id,
+                                'data': 'Saved to {} ({} bytes)'.format(
+                                    dest, len(data))})
+            except Exception as e:
+                send_msg(sock, {'type': 'error', 'id': req_id,
+                                'data': 'upload failed: {}'.format(e)})
+            continue
+
+        if mtype == 'screenshot':
+            # Also off the receive loop: a slow capture must not stop this
+            # controller from typing the next command.
+            _start_job(sock, req_id, _screenshot_job,
+                       (sock, req_id), 'screenshot')
+            continue
+
+        if mtype in ('server_add', 'server_remove', 'server_list'):
+            manager = ACTIVE_MANAGER
+            if manager is None:
+                text = '[!] the server list is not available'
+            elif mtype == 'server_add':
+                _ok, text = manager.add_server(msg.get('scheme'),
+                                               msg.get('host'),
+                                               msg.get('port'), state)
+            elif mtype == 'server_remove':
+                _ok, text = manager.remove_server(msg.get('host'), state)
+            else:
+                text = manager.list_servers(state)
+            send_msg(sock, {'type': 'output', 'id': req_id, 'data': text})
+            continue
+
+        if mtype == 'persist':
+            try:
+                manager = ACTIVE_MANAGER
+                if manager is not None:
+                    report = manager.persist()
+                else:
+                    host = str(state.entry.get('host') or '')
+                    if ':' in host and not host.startswith('['):
+                        host = '[{}]'.format(host)
+                    report = install_autostart(
+                        host, state.entry.get('port') or '')
+            except Exception as e:
+                report = 'persist failed: {}'.format(e)
+            send_msg(sock, {'type': 'output', 'id': req_id, 'data': report})
+            continue
+
+        if mtype == 'unpersist':
+            try:
+                report = remove_autostart()
+            except Exception as e:
+                report = 'unpersist failed: {}'.format(e)
+            send_msg(sock, {'type': 'output', 'id': req_id, 'data': report})
+            continue
+
+        if mtype == 'screenshare':
+            # One share per link: stop this link's previous one, then stream
+            # in a thread so commands keep working while its screen is live.
+            stop_stream(state=state)
+            stream_stop = threading.Event()
+            stream_thread = threading.Thread(
+                target=_stream_worker,
+                args=(sock, msg.get('fps'), stream_stop, req_id),
+                name='screenshare', daemon=True)
+            with state.stream_lock:
+                state.stream['stop'] = stream_stop
+                state.stream['thread'] = stream_thread
+                state.stream['id'] = req_id
+            print('[+] Screen share started ({} fps)'.format(
+                msg.get('fps') or SCREEN_DEFAULT_FPS))
+            try:
+                stream_thread.start()
+            except Exception as e:
+                # A thread that never started must not leave the link
+                # thinking a share is running (which blocked later shares).
+                with state.stream_lock:
+                    state.stream['stop'] = None
+                    state.stream['thread'] = None
+                    state.stream['id'] = None
+                send_msg(sock, {'type': 'error', 'id': req_id,
+                                'data': 'screenshare: {}'.format(e)})
+            continue
+
+        if mtype == 'screenshot_render':
+            # One silent capture every N seconds, shown in the controller's
+            # browser exactly like a live share.  Same frame/ack/viewer
+            # machinery; only the pace is an interval instead of an fps.
+            stop_stream(state=state)
+            stream_stop = threading.Event()
+            raw_interval = _render_interval(msg.get('interval'))
+            stream_thread = threading.Thread(
+                target=_stream_worker,
+                args=(sock, None, stream_stop, req_id, raw_interval),
+                name='screenshot-render', daemon=True)
+            with state.stream_lock:
+                state.stream['stop'] = stream_stop
+                state.stream['thread'] = stream_thread
+                state.stream['id'] = req_id
+            print('[+] Screenshot render started (every {:g}s)'.format(
+                raw_interval))
+            try:
+                stream_thread.start()
+            except Exception as e:
+                with state.stream_lock:
+                    state.stream['stop'] = None
+                    state.stream['thread'] = None
+                    state.stream['id'] = None
+                send_msg(sock, {'type': 'error', 'id': req_id,
+                                'data': 'screenshot render: {}'.format(e)})
+            continue
+
+        if mtype == 'screenshare_stop':
+            if stop_stream(state=state):
+                print('[+] Screen share stopped.')
+            else:
+                send_msg(sock, {'type': 'output', 'id': req_id,
+                                'data': '[client] no screen share is running'})
+            continue
+
+        if mtype == 'shell':
+            token = msg.get('token')
+            if not token:
+                send_msg(sock, {'type': 'error', 'id': req_id,
+                                'data': 'shell: controller sent no token; '
+                                        'update both scripts together'})
+                continue
+            start_interactive_shell(
+                sock, state.entry.get('host'),
+                int(state.entry.get('port') or 0),
+                state.entry.get('scheme') or 'auto', token, req_id)
+            continue
+
+        send_msg(sock, {'type': 'error', 'id': req_id,
+                        'data': 'unknown message type: {}'.format(mtype)})
+
+
 def main():
     _silence_console()           # the client must never print to its console
     _harden_console()            # a hostile/odd name must never kill printing
@@ -11154,33 +12261,48 @@ def main():
         print('usage: python client.py [address] [optional_port] [options]')
         print('       address: IP, host:port, tcp://host:port, tls://host:port,')
         print('                http://..., https://..., or a Pinggy/ngrok URL')
-        print('       --persist          install auto-start (silent) for this client')
+        print('       no address: connect to every server in the saved list (max 5)')
+        print('       --persist          save/merge the list and install auto-start')
         print('       --visible          with --persist: show a window instead')
         print('       --log-file PATH    with --persist: keep a log file')
         print('       --remove-persist   remove the auto-start entry')
+        print('       server list: $CMON_SERVERS or ~/.config/cmon/servers.json')
         print('       connection_type is only a preference; auto is recommended.')
         print('       The controller accepts every transport on one port.')
         return
 
     (target_ip, target_port, target_scheme, do_persist, do_remove,
-     visible, log_file) = parse_args(sys.argv[1:])
-    display_address = _host_header(target_ip, target_port)
-    if target_scheme in ('tcp', 'tls', 'http', 'https'):
-        display_address = '{}://{}'.format(target_scheme, display_address)
+     visible, log_file, explicit) = parse_args(sys.argv[1:])
+
+    target_entry = None
+    if explicit:
+        try:
+            target_entry = _make_server_entry(target_scheme, target_ip,
+                                              target_port)
+        except (ValueError, OSError):
+            target_entry = {'scheme': target_scheme, 'host': target_ip,
+                            'port': int(target_port)}
+    display_address = (_server_display(target_entry) if target_entry
+                       else 'the saved server list')
 
     print("[+] Reverse auto-transport screen-share client v20")
-    print("[i] Controller: {}  (preference: {})".format(
-        display_address, CONNECTION_TYPE.upper()))
-    if target_scheme in ('https', 'auto') and not _host_is_private(target_ip):
+    if target_entry is not None:
+        print("[i] Controller: {}  (preference: {})".format(
+            display_address, CONNECTION_TYPE.upper()))
+    else:
+        print("[i] Server list: {}  (preference: {})".format(
+            _server_config_path(), CONNECTION_TYPE.upper()))
+    if target_entry is not None and target_scheme in ('https', 'auto') \
+            and not _host_is_private(target_ip):
         print("[i] Public HTTPS certificate verification is ON (system trust store).")
         print("    If a direct public endpoint uses a self-signed certificate,")
         print("    set CONTROLLER_TLS_INSECURE=1 in the client environment.")
-    elif target_scheme == 'https':
+    elif target_entry is not None and target_scheme == 'https':
         print("[i] Private HTTPS: the controller's self-signed certificate is")
         print("    accepted by default. Set CONTROLLER_TLS_VERIFY=1 and")
         print("    CONTROLLER_TLS_CA for strict verification.")
 
-    if _loopback_target(target_ip) and not do_remove:
+    if target_entry is not None and _loopback_target(target_ip) and not do_remove:
         print("[i] {} is this machine's own loopback address - that only works".format(target_ip))
         print("    when controller.py runs on THIS machine. For a controller on")
         print("    another machine or VM use its LAN address (the controller")
@@ -11191,7 +12313,45 @@ def main():
         return
 
     if do_persist:
-        print(install_autostart(display_address, target_port, silent=not visible, log_file=log_file))
+        path = _server_config_path()
+        entries = _load_servers(path)
+        if entries is None:
+            entries = _default_servers()
+        persist_note = ''
+        if target_entry is not None:
+            merged = []
+            replaced = False
+            for entry in entries:
+                if _server_key(entry) == _server_key(target_entry):
+                    merged.append(target_entry)
+                    replaced = True
+                else:
+                    merged.append(entry)
+            if not replaced:
+                if len(merged) < MAX_SERVERS:
+                    merged.append(target_entry)
+                else:
+                    persist_note = ('\n[!] all 5 ip address filled; {} was not '
+                                    'added.'.format(display_address))
+            entries = merged[:MAX_SERVERS]
+        if not entries:
+            entries = _default_servers()
+        saved, err = _save_servers(entries, path)
+        if saved:
+            report = install_autostart('', '', silent=not visible,
+                                       log_file=log_file)
+        elif target_entry is not None:
+            # A read-only home must not lose the old single-target
+            # persistence: fall back to the direct address form.
+            report = install_autostart(target_ip, target_port,
+                                       silent=not visible,
+                                       log_file=log_file)
+            report += '\n[!] could not save the server list: {}'.format(err)
+        else:
+            report = install_autostart('', '', silent=not visible,
+                                       log_file=log_file)
+            report += '\n[!] could not save the server list: {}'.format(err)
+        print(report + persist_note)
         return
 
     if is_ios():
@@ -11223,369 +12383,36 @@ def main():
         _android_wake_lock(True)
         atexit.register(_android_wake_lock, False)
 
-    # Persistent working directory: survives reconnects
-    current_dir = os.getcwd()
+    global ACTIVE_MANAGER
+    if target_entry is not None:
+        # The historical one-off form: transient list, no config access, so
+        # manual tests and scripts never overwrite a user's saved servers.
+        manager = ServerManager([target_entry], persistent=False)
+    else:
+        path = _server_config_path()
+        entries = _load_servers(path)
+        if entries is None:
+            entries = _default_servers()
+            # Do not overwrite an unreadable/corrupt file the user may want
+            # to repair; seed one only when it genuinely does not exist.
+            if not os.path.exists(path):
+                _save_servers(entries, path)
+        elif not entries:
+            entries = _default_servers()
+            _save_servers(entries, path)
+        manager = ServerManager(entries, persistent=True, config_path=path)
 
-    # Outer loop: runs until this program is closed or the controller says exit
-    while True:
-        # Keep trying until the controller is up, so the start order doesn't
-        # matter. This loop never gives up: only 'exit' from the controller or
-        # closing this program stops the client.
-        failures = 0
-        client_socket = None
-        transport_label = '?'
-        while True:
-            try:
-                # The auto connector resolves DNS with a bounded wait, tries
-                # TCP/TLS/HTTP/HTTPS (WebSocket first), and completes the
-                # hello/ack before returning.  A buffering tunnel therefore
-                # fails here and the next transport is tried instead of
-                # producing a half-connected client.
-                client_socket, _family, transport_label = _open_controller_connection(
-                    target_ip, target_port, target_scheme)
-                client_socket.settimeout(None)
-                break
-            except Exception as e:
-                failures += 1
-                if failures == 1 or failures % 10 == 0:
-                    print("[!] Controller not reachable at {} - {}; retrying every {}s...".format(
-                        display_address, _connect_error_hint(e), RETRY_DELAY))
-                client_socket = None
-                time.sleep(RETRY_DELAY)
+    ACTIVE_MANAGER = manager
+    print("[i] {} server(s) configured{}".format(
+        len(manager.states),
+        '' if manager.persistent else ' (this run only)'))
+    for link_state in manager.states.values():
+        print("    - {}".format(_server_display(link_state.entry)))
 
-        print("[+] Connected to {} using {} (automatic transport)".format(
-            display_address, transport_label))
-        try:
-            _tune_socket(client_socket)  # fast reconnect when this controller dies
-        except OSError:
-            pass
-
-        # The hello was already sent and acknowledged inside the connector, so
-        # a proxy that buffers request bodies can never be mistaken for a live
-        # full-duplex link.  Serve commands until the controller goes away.
-        stop = False
-        _clear_deferred()                    # nothing left over from a dead session
-        with CANCELED_LOCK:
-            CANCELED.clear()
-        try:
-            while True:
-                if DEFERRED:
-                    # Requests read while a command was running - in order.
-                    msg = _pop_deferred()
-                else:
-                    msg = recv_msg(client_socket)
-                if msg is None:              # controller closed the connection
-                    print("[!] Controller closed the connection. Reconnecting...")
-                    break
-
-                mtype = msg.get('type')
-                req_id = msg.get('id')
-                if req_id is not None and not _valid_req_id(req_id):
-                    req_id = None       # hostile JSON can't break cancel bookkeeping
-
-                if mtype == 'frame_ack':
-                    # Screen-share credit.  Handled here, before deferral: a
-                    # delayed ack would defeat the whole flow-control scheme.
-                    _note_frame_ack(msg)
-                    continue
-
-                # The controller stopped this request (Ctrl+Z / 'stop') before we
-                # got to it: answer and move on instead of running it.
-                if mtype not in ('exit', 'hello', 'cancel', 'cmd_kill',
-                                 'screenshare_stop', 'transfer_begin',
-                                 'transfer_entries', 'transfer_file_begin',
-                                 'transfer_chunk', 'transfer_file_end',
-                                 'transfer_abort', 'transfer_end') \
-                        and _is_canceled(req_id):
-                    why = _forget_canceled(req_id) or 'Ctrl+Z'
-                    if mtype == 'search':
-                        send_msg(client_socket, {'type': 'search_done', 'id': req_id,
-                                                 'exit_code': 130})
-                    else:
-                        send_msg(client_socket, {'type': 'output', 'id': req_id,
-                                                 'data': '[client] canceled ({})'.format(why)})
-                    continue
-
-                if mtype == 'exit':
-                    stop_stream(wait=0.5)
-                    # A running upex app is persistent: it keeps running even
-                    # though this client session is ending.  Other commands
-                    # still die with the session, as before.
-                    _cancel_all_jobs('exit', include_persistent=False)
-                    try:
-                        send_msg(client_socket, {'type': 'output', 'id': req_id,
-                                                 'data': '[client] shutting down'})
-                    except OSError:
-                        pass
-                    stop = True
-                    break
-
-                if mtype == 'cmd':
-                    command = msg.get('data', '')
-                    if not isinstance(command, str):
-                        send_msg(client_socket, {'type': 'error', 'id': req_id,
-                                                 'data': 'cmd: data must be text'})
-                        continue
-                    if not command.strip():
-                        continue
-
-                    cd_result = change_dir(command, current_dir)
-                    if cd_result is not None:
-                        current_dir, output = cd_result
-                        send_msg(client_socket, {'type': 'output', 'id': req_id,
-                                                 'data': output if output is not None else '[no output]'})
-                        continue
-
-                    # Run in a worker so this receive loop stays free: the
-                    # controller can background it (Ctrl+B) and send more
-                    # commands while this one still runs.
-                    _start_job(client_socket, req_id, _cmd_job,
-                               (client_socket, command, current_dir, req_id),
-                               'cmd')
-                    continue
-
-                if mtype == 'search':
-                    # The search engine may scan a whole system; run it in a
-                    # worker so the receive loop (and Ctrl+Z / other commands)
-                    # stays responsive.  Results stream back as search_chunk.
-                    _start_job(client_socket, req_id, _search_job,
-                               (client_socket, msg, current_dir, req_id),
-                               'search')
-                    continue
-
-                if mtype == 'upex':
-                    # persist=True: this app keeps running when the controller
-                    # exits, the link drops, or the session is ended.  Only an
-                    # explicit Ctrl+Z / 'stop' / 'cancel' stops it.
-                    _start_job(client_socket, req_id, _upex_job,
-                               (client_socket, msg, current_dir, req_id),
-                               'upex', persist=True)
-                    continue
-
-                if mtype in ('cmd_kill', 'cancel'):
-                    why = msg.get('why') or 'Ctrl+Z'
-                    job = None
-                    if _valid_req_id(req_id):
-                        with ACTIVE_JOBS_LOCK:
-                            job = ACTIVE_JOBS.get(req_id)
-                    if job is not None:
-                        # A cmd/upex/screenshot is running in a worker.
-                        _cancel_job(job, why)
-                    elif mtype == 'cmd_kill':
-                        # Older controller without a request id: stop them all.
-                        _cancel_all_jobs(why)
-                    else:
-                        # Not started yet: remember it so the loop skips it.
-                        _mark_canceled(req_id, why)
-                        key = _incoming_key(req_id)
-                        state = INCOMING_TRANSFERS.get(key) if key is not None else None
-                        if state is not None:
-                            # Keep consuming until transfer_end so the byte
-                            # stream stays aligned, but discard the open file.
-                            state.abort({'reason': why})
-                        # A download runs in its own worker so this message
-                        # can stop it before another chunk is sent.
-                        _outgoing_cancel(req_id)
-                    continue
-
-                if mtype == 'download':
-                    _serve_download_request(client_socket, msg, req_id,
-                                            current_dir)
-                    continue
-
-                if mtype in ('transfer_begin', 'transfer_entries',
-                             'transfer_file_begin', 'transfer_chunk',
-                             'transfer_file_end', 'transfer_abort',
-                             'transfer_end'):
-                    _handle_transfer_message(client_socket, msg, req_id,
-                                             current_dir)
-                    continue
-
-                if mtype == 'upload':
-                    # Never trust the controller's path: a name such as
-                    # '..\\..\\evil.dll' is traversal on Windows, and an
-                    # absolute path would escape the current directory.
-                    raw_name = str(msg.get('name') or 'uploaded.bin').replace('\\', '/')
-                    name = os.path.basename(raw_name).replace('\x00', '_')
-                    if name in ('', '.', '..'):
-                        name = 'uploaded.bin'
-                    if os.name == 'nt':
-                        # Windows device names and alternate data streams are
-                        # not ordinary files: CON/NUL open devices, and ':'
-                        # selects an ADS. Do not let a remote name choose them.
-                        stem = name.split('.', 1)[0].rstrip(' .').upper()
-                        reserved = {'CON', 'PRN', 'AUX', 'NUL'}                             | {'COM{}'.format(i) for i in range(1, 10)}                             | {'LPT{}'.format(i) for i in range(1, 10)}
-                        if stem in reserved or ':' in name:
-                            name = '_' + name.replace(':', '_')
-                        name = name.rstrip(' .') or 'uploaded.bin'
-                    dest = os.path.join(current_dir, name)
-                    try:
-                        encoded = msg.get('data', '')
-                        if not isinstance(encoded, str):
-                            raise ValueError('upload data is not text')
-                        decoded_size = (len(encoded) * 3) // 4
-                        if decoded_size > MAX_MSG:
-                            raise ValueError('legacy upload exceeds one protocol '
-                                             'message; use the streamed transfer')
-                        data = base64.b64decode(encoded, validate=True)
-                        if len(data) > MAX_MSG:
-                            raise ValueError('legacy upload exceeds one protocol '
-                                             'message; use the streamed transfer')
-                        fd, tmp_path = tempfile.mkstemp(prefix='.upload-', dir=current_dir)
-                        try:
-                            with os.fdopen(fd, 'wb') as f:
-                                f.write(data)
-                            # os.replace is atomic and replaces a pre-existing
-                            # symlink instead of following it to another file.
-                            os.replace(tmp_path, dest)
-                        except Exception:
-                            try:
-                                os.remove(tmp_path)
-                            except OSError:
-                                pass
-                            raise
-                        send_msg(client_socket, {'type': 'output', 'id': req_id, 'data': 'Saved to {} ({} bytes)'.format(dest, len(data))})
-                    except Exception as e:
-                        send_msg(client_socket, {'type': 'error', 'id': req_id, 'data': 'upload failed: {}'.format(e)})
-                    continue
-
-                if mtype == 'screenshot':
-                    # Also off the receive loop: a slow capture must not stop
-                    # the controller from typing the next command.
-                    _start_job(client_socket, req_id, _screenshot_job,
-                               (client_socket, req_id), 'screenshot')
-                    continue
-
-                if mtype == 'persist':
-                    try:
-                        report = install_autostart(display_address, target_port)
-                    except Exception as e:
-                        report = 'persist failed: {}'.format(e)
-                    send_msg(client_socket, {'type': 'output', 'id': req_id, 'data': report})
-                    continue
-
-                if mtype == 'unpersist':
-                    try:
-                        report = remove_autostart()
-                    except Exception as e:
-                        report = 'unpersist failed: {}'.format(e)
-                    send_msg(client_socket, {'type': 'output', 'id': req_id, 'data': report})
-                    continue
-
-                if mtype == 'screenshare':
-                    # One share at a time: stop the previous one, then stream in
-                    # a thread so commands keep working while the screen is live.
-                    stop_stream()
-                    stream_stop = threading.Event()
-                    stream_thread = threading.Thread(
-                        target=_stream_worker,
-                        args=(client_socket, msg.get('fps'), stream_stop, req_id),
-                        name='screenshare', daemon=True)
-                    with STREAM_LOCK:
-                        STREAM['stop'] = stream_stop
-                        STREAM['thread'] = stream_thread
-                        STREAM['id'] = req_id
-                    print('[+] Screen share started ({} fps)'.format(
-                        msg.get('fps') or SCREEN_DEFAULT_FPS))
-                    try:
-                        stream_thread.start()
-                    except Exception as e:
-                        # A thread that never started must not leave STREAM
-                        # thinking a share is running (which blocked every
-                        # later screenshare).
-                        with STREAM_LOCK:
-                            STREAM['stop'] = None
-                            STREAM['thread'] = None
-                            STREAM['id'] = None
-                        send_msg(client_socket, {'type': 'error', 'id': req_id,
-                                                 'data': 'screenshare: {}'.format(e)})
-                    continue
-
-                if mtype == 'screenshot_render':
-                    # One silent capture every N seconds, shown in the
-                    # controller's browser exactly like a live share.  It uses
-                    # the same frame/ack/viewer machinery; only the pace is an
-                    # interval instead of an fps.  One stream at a time.
-                    stop_stream()
-                    stream_stop = threading.Event()
-                    raw_interval = _render_interval(msg.get('interval'))
-                    stream_thread = threading.Thread(
-                        target=_stream_worker,
-                        args=(client_socket, None, stream_stop, req_id,
-                              raw_interval),
-                        name='screenshot-render', daemon=True)
-                    with STREAM_LOCK:
-                        STREAM['stop'] = stream_stop
-                        STREAM['thread'] = stream_thread
-                        STREAM['id'] = req_id
-                    print('[+] Screenshot render started (every {:g}s)'.format(
-                        raw_interval))
-                    try:
-                        stream_thread.start()
-                    except Exception as e:
-                        # Never leave STREAM thinking a stream is running.
-                        with STREAM_LOCK:
-                            STREAM['stop'] = None
-                            STREAM['thread'] = None
-                            STREAM['id'] = None
-                        send_msg(client_socket, {'type': 'error', 'id': req_id,
-                                                 'data': 'screenshot render: {}'.format(e)})
-                    continue
-
-                if mtype == 'screenshare_stop':
-                    if stop_stream():
-                        print('[+] Screen share stopped.')
-                    else:
-                        send_msg(client_socket, {'type': 'output', 'id': req_id,
-                                                 'data': '[client] no screen share is running'})
-                    continue
-
-                if mtype == 'shell':
-                    token = msg.get('token')
-                    if not token:
-                        send_msg(client_socket, {'type': 'error', 'id': req_id,
-                                                 'data': 'shell: controller sent no token; '
-                                                         'update both scripts together'})
-                        continue
-                    start_interactive_shell(client_socket, target_ip, target_port,
-                                            target_scheme, token, req_id)
-                    continue
-
-                send_msg(client_socket, {'type': 'error', 'id': req_id,
-                                         'data': 'unknown message type: {}'.format(mtype)})
-        except OSError as e:
-            print("[!] Connection error: {}. Reconnecting...".format(e))
-        except Exception as e:                  # never let one bad message kill us
-            print("[!] Unexpected error: {}. Reconnecting...".format(e))
-
-        # Long commands die with the link, but an upex app does not: it was
-        # asked to keep running until Ctrl+Z / 'stop' / 'cancel'.  A later
-        # reconnect gets a fresh link; the app (and its output pipe) continue.
-        _cancel_all_jobs('controller disconnected', include_persistent=False)
-        stop_stream(wait=0.5)                   # a share cannot outlive its socket
-        stop_shell()                            # ... and neither can an old shell
-        _abort_outgoing_transfers()             # stop download workers
-        _abort_incoming_transfers()             # remove unfinished partial files
-        try:
-            client_socket.shutdown(socket.SHUT_RDWR)   # wakes a parked send/recv
-        except OSError:
-            pass
-        try:
-            client_socket.close()
-        except OSError:
-            pass
-
-        if stop:
-            # 'exit session' ends this session, not the upex apps it started.
-            # Stay as a silent keeper until they finish so their stdout pipe
-            # never breaks under them; then exit for good (no reconnect).
-            _wait_persistent_jobs()
-            print("[+] Controller requested shutdown. Exiting.")
-            break
-        # otherwise: wait one retry interval, so a peer that accepts and then
-        # immediately drops the connection cannot be hammered in a hot loop
-        time.sleep(RETRY_DELAY)
-
+    manager.start()
+    manager.wait()
+    ACTIVE_MANAGER = None
+    print("[+] All controller sessions ended. Exiting.")
 
 if __name__ == "__main__":
     # Zero console output is a hard rule, even for fatal startup errors.
